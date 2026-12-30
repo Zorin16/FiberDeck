@@ -4,6 +4,30 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.1.0] — 2026-12-30
+
+Breakthrough: the v1.0.9 redacted SubmitForm skeleton revealed the
+actual login mechanism of this plain HG8245 — cookie-tid. There is
+no form submit at all: SubmitForm expires the old cookie, sets
+`Cookie=tid=MD5("" + cnt) + MD5(username + cnt) +
+MD5(MD5(password) + cnt) + ":Language:" + Language +
+":id=-1;path=/"` (cnt = the page-embedded GetRandCnt() value),
+then navigates GET /login.cgi. v1.1.0 parses that cookie
+expression tree exactly from the page JS (concatenation order,
+separators, MD5 nesting, cnt placement, Language value), evaluates
+it with the entered credentials, and makes exactly one
+credential-bearing GET. The tid cookie stays in the session jar
+for every feature request, with router Set-Cookie updates merged
+in. Confidence gate unchanged: expression not fully proven, or
+nonce unreadable, means NO attempt is sent. Skeleton masking is
+fixed: literals are tokenized properly, so code expressions are
+never again masked as one long string (the v1.0.9 masking bug ate
+the cookie line). Login success handling follows same-host
+redirects and Waiting... interstitials and verifies ambiguous
+landings; a returned login form (txt_Password/LoginTimes) is a
+rejection. Login unconfirmed until retest — browser login first,
+then exactly one Connect.
+
 ## [1.0.9] — 2026-12-30
 
 Login, ending the guessing in one release. v1.0.8's confidence

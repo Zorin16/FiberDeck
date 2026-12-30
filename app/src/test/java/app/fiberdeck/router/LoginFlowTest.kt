@@ -1299,4 +1299,170 @@ class LoginFlowTest {
             transport.requests.count { it.path.contains("login.cgi") },
         )
     }
+    // v1.1.0: cookie-tid login, skeleton-proven on the user's plain
+    // HG8245. Fixture replicates the redacted SubmitForm tail.
+    private val cookieTidPage = """
+        <html><head><script src="/js/md5.js"></script>
+        <script src="/js/lib/jquery.min.js"></script>
+        <script>
+        var LoginTimes = 0;
+        var Var_DefaultLang = 'english';
+        var Language = 'english';
+        function GetRandCnt() {return 1234}
+        function MD5(s) { return hex_md5(s); }
+        function stModifyUserInfo(domain,UserName,UserLevel) {
+            this.domain = domain;
+            this.UserName = UserName;
+            this.UserLevel = UserLevel;
+        }
+        function SubmitForm() {
+            var Username = document.getElementById('txt_Username');
+            var Password = document.getElementById('txt_Password');
+            var cookie = document.cookie;
+            if ("" != cookie) {
+                var date = new Date();
+                date.setTime(date.getTime() - 10000);
+                var cookie22 = cookie + ";expires=" + date.toGMTString();
+                document.cookie = cookie22;
+            }
+            var cnt = GetRandCnt();
+            var cookie2 = "Cookie=" + "tid=" + MD5("" + cnt) + MD5(Username.value + cnt ) + MD5(MD5(Password.value) + cnt) + ":" + "Language:" + Language + ":" + "id=-1;path=/";
+            document.cookie = cookie2;
+            Username.disabled = true;
+            Password.disabled = true;
+            window.location.replace('/login.cgi');
+            return true;
+        }
+        function LoadFrame() { init(); }
+        function init() {}
+        </script></head>
+        <body><input id="txt_Username">
+        <input id="txt_Password" type="password"></body></html>
+    """.trimIndent()
+
+    private fun md5Hex(value: String): String =
+        java.security.MessageDigest.getInstance("MD5")
+            .digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    @Test
+    fun `cookie-tid recipe parses exactly and skeleton keeps cookie line`() {
+        val scheme = LoginSchemeDetector.detect(cookieTidPage)
+        assertEquals(LoginMode.COOKIE_TID, scheme.mode)
+        assertTrue(scheme.recipeConfident)
+        assertEquals("GET", scheme.submitMethod)
+        assertEquals("/login.cgi", scheme.loginPath)
+        assertEquals(
+            "'Cookie='+'tid='+MD5(''+cnt)+MD5(username+cnt)" +
+                "+MD5(MD5(password)+cnt)+':'+'Language:'+Language" +
+                "+':'+'id=-1;path=/'",
+            scheme.cookieRecipeShape,
+        )
+        val expected = "tid=" + md5Hex("1234") +
+            md5Hex("telecomadmin1234") +
+            md5Hex(md5Hex("secret") + "1234") +
+            ":Language:english:id=-1"
+        assertEquals(
+            "Cookie" to expected,
+            scheme.tidCookie("telecomadmin", "secret"),
+        )
+        // Masking regression: cookie expression verbatim, nonce masked.
+        assertTrue(scheme.skeleton.contains("MD5(\"\" + cnt)"))
+        assertTrue(scheme.skeleton.contains("MD5(Username.value + cnt )"))
+        assertTrue(scheme.skeleton.contains("\"id=-1;path=/\""))
+        assertTrue(!scheme.skeleton.contains("1234"))
+        assertTrue(!scheme.cookieRecipeShape.contains("secret"))
+    }
+
+    @Test
+    fun `cookie-tid login sends exact cookie once and reuses it`() {
+        val transport = FakeTransport { req, _ ->
+            when {
+                req.path == "/" -> response(cookieTidPage)
+                req.path == "/js/md5.js" ->
+                    response("function hex_md5(s){return s;}")
+                req.path == "/login.cgi" ->
+                    response("<html><frameset></frameset></html>")
+                req.path == "/html/deviceinfo.asp" ->
+                    response("<html>device info page</html>")
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        val submits = transport.requests.filter {
+            it.path.contains("login.cgi")
+        }
+        assertEquals(1, submits.size)
+        assertEquals("GET", submits.single().method)
+        val expectedCookie = "Cookie=tid=" + md5Hex("1234") +
+            md5Hex("telecomadmin1234") +
+            md5Hex(md5Hex("secret") + "1234") +
+            ":Language:english:id=-1"
+        assertEquals(expectedCookie, submits.single().cookieAtSend)
+        // Session persistence: feature fetch carries the tid cookie.
+        kotlinx.coroutines.runBlocking {
+            c.withPanelSession { it.fetchRaw("/html/deviceinfo.asp") }
+        }
+        val feature = transport.requests.last {
+            it.path == "/html/deviceinfo.asp"
+        }
+        assertEquals(expectedCookie, feature.cookieAtSend)
+        assertEquals(
+            1,
+            transport.requests.count { it.path.contains("login.cgi") },
+        )
+    }
+
+    @Test
+    fun `unparseable tid expression sends no attempt`() {
+        val page = cookieTidPage.replace(
+            "MD5(MD5(Password.value) + cnt)",
+            "mysteryHash(Password.value, cnt)",
+        )
+        val transport = FakeTransport { req, _ ->
+            when (req.path) {
+                "/" -> response(page)
+                "/js/md5.js" -> response("function hex_md5(s){return s;}")
+                else -> response("", 404)
+            }
+        }
+        try {
+            client(transport).loginLocked()
+            fail("expected SchemeNotUnderstood")
+        } catch (e: RouterException.SchemeNotUnderstood) {
+            assertTrue(
+                e.diagnostics!!.contains("no credential attempt sent"),
+            )
+            assertTrue(!e.diagnostics!!.contains("secret"))
+        }
+        assertEquals(
+            0,
+            transport.requests.count { it.path.contains("login.cgi") },
+        )
+    }
+
+    @Test
+    fun `cookie-tid rejection returns login page and fails once`() {
+        val transport = FakeTransport { req, _ ->
+            when {
+                req.path == "/" -> response(cookieTidPage)
+                req.path == "/js/md5.js" ->
+                    response("function hex_md5(s){return s;}")
+                req.path == "/login.cgi" -> response(cookieTidPage)
+                else -> response("", 404)
+            }
+        }
+        try {
+            client(transport).loginLocked()
+            fail("expected BadCredentials")
+        } catch (e: RouterException.BadCredentials) {
+            assertTrue(!e.diagnostics!!.contains("secret"))
+        }
+        assertEquals(
+            1,
+            transport.requests.count { it.path.contains("login.cgi") },
+        )
+    }
 }

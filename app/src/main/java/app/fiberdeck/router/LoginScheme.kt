@@ -53,10 +53,29 @@ enum class PasswordTransform {
  *    in the page and rides the form submit as the token field
  *    (`x.X_HW_Token` unless the JS names another), with the
  *    password transform the JS addParameter expression defines.
+ *  - [COOKIE_TID]: the user's plain HG8245, proven by the v1.0.9
+ *    redacted SubmitForm skeleton (2026-12-30): no form element;
+ *    SubmitForm expires the old cookie, sets
+ *    `Cookie=tid=MD5("" + cnt) + MD5(username + cnt) +
+ *    MD5(MD5(password) + cnt) + ":Language:" + Language +
+ *    ":id=-1;path=/"` (cnt = GetRandCnt(), 4-digit), then
+ *    `window.location.replace('/login.cgi')`. Exactly one
+ *    credential-bearing GET; the tid cookie is the session cookie.
  *  - [NO_TOKEN_FORM]: page shows a credential form but no token
  *    mechanism at all — submit the form without token fields.
  */
-enum class LoginMode { TOKEN_FORM, COOKIE_RID, EMBEDDED_TOKEN_FORM, NO_TOKEN_FORM }
+enum class LoginMode { TOKEN_FORM, COOKIE_RID, COOKIE_TID, EMBEDDED_TOKEN_FORM, NO_TOKEN_FORM }
+
+/** One term of a cookie expression parsed from the page JS. */
+sealed interface CookiePart {
+    data class Literal(val value: String) : CookiePart
+    data object Username : CookiePart
+    data object Password : CookiePart
+    data object Nonce : CookiePart
+    data object Language : CookiePart
+    data class Md5(val inner: List<CookiePart>, val uppercase: Boolean = false) : CookiePart
+    data class Base64Of(val inner: List<CookiePart>) : CookiePart
+}
 
 /** Role of one parsed submit field in the page's own recipe. */
 enum class RecipeFieldKind { USERNAME, PASSWORD, LANGUAGE, NONCE, LITERAL, UNKNOWN }
@@ -131,6 +150,10 @@ data class LoginScheme(
      * page JS — contains no user credentials.
      */
     val skeleton: String = "",
+    /** Parsed cookie-tid expression terms, in page-JS order. */
+    val cookieParts: List<CookiePart> = emptyList(),
+    /** Cookie recipe shape for diagnostics (placeholders, no values). */
+    val cookieRecipeShape: String = "",
 ) {
     fun encodePassword(password: String): String =
         encodePassword(password, embeddedNonce.orEmpty())
@@ -227,6 +250,34 @@ data class LoginScheme(
         return "rid=$rid:Language:$language:id=-1"
     }
 
+    /**
+     * Cookie-tid login cookie exactly as the page JS builds it,
+     * evaluated from the parsed expression tree. Returns cookie
+     * name to value (the `;path=/` attribute is not sent), or null
+     * when the expression/nonce is unavailable — caller must then
+     * send NO credential attempt.
+     */
+    fun tidCookie(username: String, password: String): Pair<String, String>? {
+        val cnt = embeddedNonce ?: return null
+        if (cookieParts.isEmpty()) return null
+        fun eval(parts: List<CookiePart>): String = parts.joinToString("") { part ->
+            when (part) {
+                is CookiePart.Literal -> part.value
+                CookiePart.Username -> username
+                CookiePart.Password -> password
+                CookiePart.Nonce -> cnt
+                CookiePart.Language -> language
+                is CookiePart.Md5 -> digestHex("MD5", eval(part.inner))
+                    .let { if (part.uppercase) it.uppercase() else it }
+                is CookiePart.Base64Of -> base64(eval(part.inner))
+            }
+        }
+        val pair = eval(cookieParts).substringBefore(';').trim()
+        val idx = pair.indexOf('=')
+        if (idx <= 0) return null
+        return pair.substring(0, idx).trim() to pair.substring(idx + 1).trim()
+    }
+
     private fun digestHex(algorithm: String, value: String): String =
         MessageDigest.getInstance(algorithm)
             .digest(value.toByteArray(Charsets.UTF_8))
@@ -249,7 +300,7 @@ object LoginSchemeDetector {
     val markerNames = listOf(
         "GetRandCnt", "GetRandCount", "RndSecurityFormat", "rid=",
         "txt_Username", "txt_Password", "hex_md5", "sha256",
-        "base64encode", "login.cgi",
+        "base64encode", "login.cgi", "tid=",
     )
 
     fun markersIn(text: String): List<String> =
@@ -356,6 +407,9 @@ object LoginSchemeDetector {
             ?: "english"
         val nonce = embeddedNonce(text)
         val noncePath = nonceEndpoint(text)
+        val tid = cookieTidRecipe(text, language)
+        val tidHint = text.contains("tid=", ignoreCase = true) &&
+            text.contains("document.cookie", ignoreCase = true)
         val params = (addParameters(text) + submitAssignments(text) +
             objectLiteralFields(text))
             .distinctBy { it.first.lowercase() }
@@ -394,6 +448,7 @@ object LoginSchemeDetector {
                 )
             )
         val mode = when {
+            tidHint -> LoginMode.COOKIE_TID
             (nonce != null || noncePath != null) && ridHint ->
                 LoginMode.COOKIE_RID
             embeddedVariant -> LoginMode.EMBEDDED_TOKEN_FORM
@@ -420,6 +475,8 @@ object LoginSchemeDetector {
         val formActionRaw = loginForm?.action
             ?.takeIf { it.contains("login.cgi", true) }
         val action = when {
+            mode == LoginMode.COOKIE_TID ->
+                (tid?.loginPath ?: "/login.cgi") to null
             location != null -> location.first to null
             formActionRaw != null -> {
                 val path = formActionRaw.substringBefore('?').trim()
@@ -513,7 +570,11 @@ object LoginSchemeDetector {
             )
         if (!tokenPlaced) missing += "token placement"
         if (!actionParsed) missing += "login action"
-        val confident = missing.isEmpty()
+        val confident = if (mode == LoginMode.COOKIE_TID) {
+            tid?.confident == true && nonce != null
+        } else {
+            missing.isEmpty()
+        }
         return LoginScheme(
             transform = transform,
             userField = paramField(params, "UserName", "Username") ?: "UserName",
@@ -543,18 +604,39 @@ object LoginSchemeDetector {
             submitFieldNames = params.map { it.first }.distinct(),
             recipeFields = recipe,
             recipeConfident = confident,
-            ambiguityReason = if (confident) null else
-                "recipe ambiguous: missing " + missing.joinToString(", "),
+            ambiguityReason = when {
+                confident -> null
+                mode == LoginMode.COOKIE_TID ->
+                    "cookie-tid recipe ambiguous: " +
+                        (tid?.reason ?: "cookie expression not parsed") +
+                        if (nonce == null) "; nonce unreadable" else ""
+                else ->
+                    "recipe ambiguous: missing " +
+                        missing.joinToString(", ")
+            },
             formInputNames = formInputNames(pageHtml),
-            cookieNames = cookieNames(text),
+            cookieNames = (cookieNames(text) +
+                listOfNotNull(
+                    if (mode == LoginMode.COOKIE_TID) "Cookie" else null,
+                )).distinct(),
             submitCalls = submitCalls(text),
-            passwordExprShape = passwordExprShape(text, renamedParams),
+            passwordExprShape = if (mode == LoginMode.COOKIE_TID) {
+                tid?.shape ?: "unknown"
+            } else {
+                passwordExprShape(text, renamedParams)
+            },
             stModifyShape = stModifyShape(text),
-            submitMethod = submitMethod,
+            submitMethod = if (mode == LoginMode.COOKIE_TID) {
+                "GET"
+            } else {
+                submitMethod
+            },
             urlQueryRecipe = urlQueryRecipe,
             formShape = formShape(pageHtml, text),
             interestingLiterals = interestingLiterals(text),
             skeleton = skeleton(text),
+            cookieParts = tid?.parts ?: emptyList(),
+            cookieRecipeShape = tid?.shape ?: "",
         )
     }
 
@@ -1060,10 +1142,10 @@ object LoginSchemeDetector {
     fun interestingLiterals(text: String): List<String> {
         val keys = listOf(
             "cgi", ".asp", "UserName", "PassWord", "Token", "Language",
-            "txt_Username", "txt_Password",
+            "txt_Username", "txt_Password", "tid=", "Cookie=", "path=/",
         )
-        return Regex("""['"]([^'"\n<>;]{1,200})['"]""").findAll(text)
-            .map { it.groupValues[1] }
+        return stringLiterals(text)
+            .filter { it.length in 1..200 && !it.contains('<') }
             .filter { lit -> keys.any { lit.contains(it, true) } }
             .map { redactLiteral(it) }
             .distinct().take(40).toList()
@@ -1094,13 +1176,36 @@ object LoginSchemeDetector {
     }
 
     private fun redactCode(code: String): String {
-        // Same-quote matching only: a ['"]...['"] pattern matches
-        // ACROSS literals and leaves long strings unmasked.
-        var out = code.replace(
-            Regex("""'[^'\n]{25,}'|"[^"\n]{25,}""""),
-        ) { match ->
-            "'…len${match.value.length - 2}'"
+        // Tokenize literals properly. Regex masking matched ACROSS
+        // concatenated literals: v1.0.9's skeleton ate the whole
+        // cookie expression ("" + cnt) + MD5(...) + ":" as one
+        // 72-char "string". Now each literal is judged alone: long
+        // prose (alerts/footer) is masked, code-bearing literals
+        // (paths, field names, cookie pieces) stay verbatim.
+        val masked = StringBuilder()
+        var i = 0
+        while (i < code.length) {
+            val c = code[i]
+            if (c == '\'' || c == '"') {
+                val end = literalEnd(code, i)
+                if (end > i) {
+                    val literal = code.substring(i + 1, end)
+                    val codeLike = literal.any { it in "=;:/." } ||
+                        literal.contains("cgi", true) ||
+                        literal.contains("tid", true)
+                    if (literal.length >= 25 && !codeLike) {
+                        masked.append("'\u2026len${literal.length}'")
+                    } else {
+                        masked.append(code.substring(i, end + 1))
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+            masked.append(c)
+            i++
         }
+        var out = masked.toString()
         out = out.replace(
             Regex("""([?&][\w.]+=)[^'"&\s]+"""), "$1###",
         )
@@ -1108,6 +1213,343 @@ object LoginSchemeDetector {
         return out.lines().map { it.trim() }
             .filter { it.isNotEmpty() }
             .joinToString("\n")
+    }
+
+    // ---- cookie-tid recipe (v1.1.0, skeleton-proven) --------------------
+
+    data class CookieTidRecipe(
+        val parts: List<CookiePart>,
+        val shape: String,
+        val confident: Boolean,
+        val reason: String?,
+        val loginPath: String?,
+    )
+
+    /**
+     * Parses the cookie-tid login exactly as the page JS writes it:
+     * `document.cookie = <expr>` (possibly via a variable) where the
+     * expression concatenates literals, MD5()/hex_md5() of username /
+     * password / GetRandCnt() nonce, and the Language variable, then
+     * navigates to login.cgi. Confident only when tid= literal,
+     * username, password-inside-MD5, nonce and the login.cgi
+     * navigation are all proven from the page — otherwise the caller
+     * sends NO credential attempt.
+     */
+    fun cookieTidRecipe(text: String, language: String): CookieTidRecipe? {
+        if (!text.contains("tid=", ignoreCase = true)) return null
+        val loginPath = Regex(
+            """(?:window\.)?location(?:\.replace\s*\(|\.href\s*=|\s*=)\s*['"]([^'"]*login\.cgi[^'"]*)['"]""",
+            RegexOption.IGNORE_CASE,
+        ).find(text)?.groupValues?.get(1)?.let { raw ->
+            val path = raw.substringBefore('?').trim()
+            if (path.startsWith("/")) path else "/$path"
+        }
+        // Element variables: var Username = getElementById('txt_Username')
+        val elementVars = mutableMapOf<String, String>()
+        Regex(
+            """\b([A-Za-z_$][\w$]*)\s*=\s*(?:document\.)?getElementById\s*\(\s*['"]([^'"]+)['"]\s*\)""",
+        ).findAll(text).forEach {
+            elementVars[it.groupValues[1]] = it.groupValues[2]
+        }
+        // Nonce variables: var cnt = GetRandCnt();
+        val nonceVars = Regex(
+            """\b([A-Za-z_$][\w$]*)\s*=\s*GetRandC(?:nt|ount)\s*\(\s*\)""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(text).map { it.groupValues[1] }.toSet()
+        val md5Upper = functionBody(text, "MD5")?.let { body ->
+            body.contains("toUpperCase", ignoreCase = true)
+        } ?: false
+
+        lateinit var parseConcat: (String, Int) -> List<CookiePart>?
+
+        fun parseTerm(raw: String, depth: Int): List<CookiePart>? {
+            var term = raw.trim()
+            if (term.startsWith("(") && term.endsWith(")") &&
+                matchingParen(term) == term.lastIndex
+            ) {
+                term = term.substring(1, term.lastIndex).trim()
+                return parseConcat(term, depth + 1)
+            }
+            // String literal (either quote, escapes minimal).
+            Regex("""^'((?:[^'\\]|\\.)*)'$""").matchEntire(term)?.let {
+                return listOf(CookiePart.Literal(unescapeJs(it.groupValues[1])))
+            }
+            Regex("""^"((?:[^"\\]|\\.)*)"$""").matchEntire(term)?.let {
+                return listOf(CookiePart.Literal(unescapeJs(it.groupValues[1])))
+            }
+            if (Regex("""^-?\d+$""").matches(term)) {
+                return listOf(CookiePart.Literal(term))
+            }
+            // MD5(...) / hex_md5(...) with optional case conversion.
+            Regex(
+                """^(?:MD5|hex_md5)\s*\((.*)\)\s*(?:\.\s*(toUpperCase|toLowerCase)\s*\(\s*\))?$""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            ).matchEntire(term)?.let { match ->
+                val inner = parseConcat(match.groupValues[1], depth + 1)
+                    ?: return null
+                val upper = when (match.groupValues[2].lowercase()) {
+                    "touppercase" -> true
+                    "tolowercase" -> false
+                    else -> md5Upper
+                }
+                return listOf(CookiePart.Md5(inner, upper))
+            }
+            Regex(
+                """^base64encode\s*\((.*)\)$""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+            ).matchEntire(term)?.let { match ->
+                val inner = parseConcat(match.groupValues[1], depth + 1)
+                    ?: return null
+                return listOf(CookiePart.Base64Of(inner))
+            }
+            if (Regex(
+                    """^GetRandC(?:nt|ount)\s*\(\s*\)$""",
+                    RegexOption.IGNORE_CASE,
+                ).matches(term)
+            ) {
+                return listOf(CookiePart.Nonce)
+            }
+            // getElementById('txt_Username').value
+            Regex(
+                """^(?:document\.)?getElementById\s*\(\s*['"]([^'"]+)['"]\s*\)\s*(?:\.value)?$""",
+            ).matchEntire(term)?.let { match ->
+                return when {
+                    match.groupValues[1].contains("username", true) ->
+                        listOf(CookiePart.Username)
+                    match.groupValues[1].contains("password", true) ->
+                        listOf(CookiePart.Password)
+                    else -> null
+                }
+            }
+            // <elementVar>.value
+            Regex("""^([A-Za-z_$][\w$]*)\.value$""").matchEntire(term)
+                ?.let { match ->
+                    val name = match.groupValues[1]
+                    val elementId = elementVars[name]
+                    return when {
+                        elementId?.contains("username", true) == true ||
+                            name.equals("Username", true) ||
+                            name.equals("UserName", true) ->
+                            listOf(CookiePart.Username)
+                        elementId?.contains("password", true) == true ||
+                            name.equals("Password", true) ||
+                            name.equals("PassWord", true) ->
+                            listOf(CookiePart.Password)
+                        else -> null
+                    }
+                }
+            // Bare identifier.
+            if (Regex("""^[A-Za-z_$][\w$]*$""").matches(term)) {
+                when {
+                    term in nonceVars ||
+                        term.equals("cnt", true) ||
+                        term.equals("nonce", true) ->
+                        return listOf(CookiePart.Nonce)
+                    term.equals("Language", true) ->
+                        return listOf(CookiePart.Language)
+                    term.equals("username", true) ->
+                        return listOf(CookiePart.Username)
+                    term.equals("password", true) ->
+                        return listOf(CookiePart.Password)
+                }
+                // Resolve a variable assignment (var x = <expr>;),
+                // skipping element lookups handled above.
+                val rhs = assignmentRhs(text, term)
+                    ?.takeIf {
+                        !it.contains("getElementById", true) &&
+                            !it.contains("document.cookie", true)
+                    } ?: return null
+                if (rhs.trim() == term) return null
+                return parseConcat(rhs, depth + 1)
+            }
+            return null
+        }
+
+        parseConcat = { expr, depth ->
+            if (depth > 6) {
+                null
+            } else {
+                val parts = mutableListOf<CookiePart>()
+                var ok = true
+                for (term in splitTopLevelPlus(expr)) {
+                    val parsed = parseTerm(term, depth)
+                    if (parsed == null) {
+                        ok = false
+                        break
+                    }
+                    parts += parsed
+                }
+                if (ok) parts else null
+            }
+        }
+
+        // Every document.cookie assignment, statement-scanned so a
+        // ';' inside a literal (";path=/") does not truncate it.
+        val candidates = mutableListOf<List<CookiePart>>()
+        var unparsedTid = false
+        for (assign in Regex("""document\.cookie\s*=\s*""")
+            .findAll(text)) {
+            var expr = statementFrom(text, assign.range.last + 1)
+                ?: continue
+            if (expr.contains("expires", true) ||
+                expr.contains("toGMTString", true)
+            ) {
+                continue // expiring the old cookie, not the login one
+            }
+            if (Regex("""^[A-Za-z_$][\w$]*$""").matches(expr.trim())) {
+                expr = assignmentRhs(text, expr.trim()) ?: continue
+            }
+            val parts = parseConcat(expr, 0)
+            if (parts == null) {
+                if (expr.contains("tid=", true)) unparsedTid = true
+                continue
+            }
+            candidates += parts
+        }
+        val parts = candidates.firstOrNull { candidate ->
+            flattenParts(candidate).any {
+                it is CookiePart.Literal &&
+                    it.value.contains("tid=", ignoreCase = true)
+            }
+        } ?: return CookieTidRecipe(
+            emptyList(), "unparsed", false,
+            if (unparsedTid) {
+                "tid cookie expression could not be parsed"
+            } else {
+                "no tid cookie assignment found"
+            },
+            loginPath,
+        )
+        val flat = flattenParts(parts)
+        val missing = mutableListOf<String>()
+        if (flat.none { it == CookiePart.Username }) missing += "username"
+        val passwordInMd5 = parts.any { part ->
+            part is CookiePart.Md5 &&
+                flattenParts(listOf(part)).any { it == CookiePart.Password }
+        }
+        if (!passwordInMd5) missing += "password inside MD5"
+        if (flat.none { it == CookiePart.Nonce }) missing += "nonce"
+        if (loginPath == null) missing += "login.cgi navigation"
+        return CookieTidRecipe(
+            parts = parts,
+            shape = cookieShape(parts),
+            confident = missing.isEmpty(),
+            reason = if (missing.isEmpty()) null else
+                "missing " + missing.joinToString(", "),
+            loginPath = loginPath,
+        )
+    }
+
+    private fun flattenParts(parts: List<CookiePart>): List<CookiePart> =
+        parts.flatMap { part ->
+            when (part) {
+                is CookiePart.Md5 -> listOf(part) + flattenParts(part.inner)
+                is CookiePart.Base64Of ->
+                    listOf(part) + flattenParts(part.inner)
+                else -> listOf(part)
+            }
+        }
+
+    /** Recipe shape with placeholders — never credential/nonce values. */
+    fun cookieShape(parts: List<CookiePart>): String =
+        parts.joinToString("+") { part ->
+            when (part) {
+                is CookiePart.Literal ->
+                    "'" + part.value.replace(Regex("""\d{3,}"""), "###") + "'"
+                CookiePart.Username -> "username"
+                CookiePart.Password -> "password"
+                CookiePart.Nonce -> "cnt"
+                CookiePart.Language -> "Language"
+                is CookiePart.Md5 -> "MD5(" + cookieShape(part.inner) + ")"
+                is CookiePart.Base64Of ->
+                    "base64encode(" + cookieShape(part.inner) + ")"
+            }
+        }
+
+    private fun unescapeJs(value: String): String = value
+        .replace("\\'", "'").replace("\\\"", "\"")
+        .replace("\\\\", "\\")
+
+    /**
+     * Statement text starting at [start] up to the top-level ';'
+     * (quotes and parens respected, so ";path=/" inside a literal
+     * does not end the statement).
+     */
+    private fun statementFrom(text: String, start: Int): String? {
+        var depth = 0
+        var quote: Char? = null
+        var i = start
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                quote != null -> {
+                    if (c == '\\') i++
+                    else if (c == quote) quote = null
+                }
+                c == '\'' || c == '"' -> quote = c
+                c == '(' || c == '[' || c == '{' -> depth++
+                c == ')' || c == ']' || c == '}' -> depth--
+                c == ';' && depth == 0 ->
+                    return text.substring(start, i).trim()
+                c == '\n' && depth == 0 &&
+                    text.substring(start, i).isNotBlank() &&
+                    !text.substring(start, i).trimEnd().endsWith("+") ->
+                    return text.substring(start, i).trim()
+            }
+            i++
+        }
+        return text.substring(start).trim().takeIf { it.isNotEmpty() }
+    }
+
+    /** RHS of the last `var name = ...;` / `name = ...;` assignment. */
+    private fun assignmentRhs(text: String, name: String): String? {
+        val matches = Regex(
+            """(?:var\s+|let\s+|const\s+)?\b${Regex.escape(name)}\s*=(?!=)\s*""",
+        ).findAll(text).toList()
+        for (match in matches.asReversed()) {
+            val rhs = statementFrom(text, match.range.last + 1)
+            if (!rhs.isNullOrBlank()) return rhs
+        }
+        return null
+    }
+
+    /**
+     * Every string literal in [text], tokenized properly: a quote
+     * opens a literal and the SAME quote closes it. Regex scanning
+     * matched across concatenated literals (v1.0.9 skeleton ate the
+     * cookie expression as one 72-char "string").
+     */
+    fun stringLiterals(text: String): List<String> {
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '\'' || c == '"') {
+                val end = literalEnd(text, i)
+                if (end > i) {
+                    out += text.substring(i + 1, end)
+                    i = end + 1
+                    continue
+                }
+            }
+            i++
+        }
+        return out
+    }
+
+    /** Index of the closing quote of the literal opening at [open]. */
+    private fun literalEnd(text: String, open: Int): Int {
+        val quote = text[open]
+        var i = open + 1
+        while (i < text.length) {
+            when {
+                text[i] == '\\' -> i++
+                text[i] == quote -> return i
+                text[i] == '\n' -> return -1
+            }
+            i++
+        }
+        return -1
     }
 
     /**

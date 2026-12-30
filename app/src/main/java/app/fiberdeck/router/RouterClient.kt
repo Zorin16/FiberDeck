@@ -114,6 +114,8 @@ class RouterClient(
             scheme.mode,
             when (scheme.mode) {
                 LoginMode.COOKIE_RID -> "old-panel cookie login"
+                LoginMode.COOKIE_TID ->
+                    "cookie-tid login (MD5 chain cookie + GET login.cgi)"
                 LoginMode.TOKEN_FORM -> "token form"
                 LoginMode.EMBEDDED_TOKEN_FORM ->
                     "page-embedded GetRandCnt token form"
@@ -161,6 +163,9 @@ class RouterClient(
                 scheme.interestingLiterals.joinToString(" | ")
                     .ifEmpty { "none" },
         )
+        if (scheme.cookieRecipeShape.isNotEmpty()) {
+            diag.note("cookie recipe: " + scheme.cookieRecipeShape)
+        }
         scheme.ambiguityReason?.let { diag.note(it) }
         if (scheme.skeleton.isNotEmpty()) {
             diag.note("--- redacted login JS skeleton ---")
@@ -187,6 +192,18 @@ class RouterClient(
             // send nothing, and let diagnostics name the shape.
             diag.note("no credential attempt sent (nonce unreadable)")
             fail(RouterException.SchemeNotUnderstood(), diag)
+        }
+        if (scheme.mode == LoginMode.COOKIE_TID &&
+            (!scheme.recipeConfident || scheme.embeddedNonce == null)
+        ) {
+            // Cookie-tid panel but the cookie expression or nonce
+            // could not be proven from the page: send NOTHING.
+            diag.note("no credential attempt sent (cookie-tid recipe ambiguous)")
+            fail(RouterException.SchemeNotUnderstood(), diag)
+        }
+        if (scheme.mode == LoginMode.COOKIE_TID) {
+            loginCookieTid(scheme, loginPagePath, diag)
+            return
         }
         if (scheme.mode == LoginMode.COOKIE_RID) {
             loginCookieRid(scheme, loginPagePath, diag)
@@ -298,6 +315,42 @@ class RouterClient(
         finishLogin(response, "old-panel cookie login", diag, "GET", scheme.submitPath())
     }
 
+    /**
+     * Cookie-tid login (user's plain HG8245, skeleton-proven):
+     * expire any old cookie, set the tid cookie exactly as the page
+     * JS builds it, then GET /login.cgi exactly once — the browser's
+     * window.location.replace. The tid cookie stays in the jar as
+     * the session cookie for every feature request; router
+     * Set-Cookie updates merge into the same jar.
+     */
+    private fun loginCookieTid(scheme: LoginScheme, loginPagePath: String, diag: LoginDiagnostics) {
+        val (name, value) = scheme.tidCookie(username, password) ?: run {
+            diag.note("no credential attempt sent (tid cookie unevaluable)")
+            fail(RouterException.SchemeNotUnderstood(), diag)
+        }
+        http.clearCookies()
+        http.setCookie(name, value)
+        if (loginPacingMs > 0) Thread.sleep(loginPacingMs)
+        val response = try {
+            http.request(
+                method = "GET",
+                path = scheme.submitPath(),
+                headers = panelHeaders(refererPath = loginPagePath),
+                retryOnStaleConnection = false,
+                readTimeoutMs = 10_000,
+            )
+        } catch (e: IOException) {
+            diag.submit("GET", scheme.submitPath(), null, null, failureKind(e))
+            fail(
+                RouterException.Unreachable(
+                    host, e, stage = "login submit", kind = failureKind(e),
+                ),
+                diag,
+            )
+        }
+        finishLogin(response, "cookie-tid login", diag, "GET", scheme.submitPath())
+    }
+
     private fun finishLogin(
         response: HttpResponse,
         detail: String?,
@@ -311,7 +364,41 @@ class RouterClient(
                 response.body, response.header("Location"),
             ),
         )
-        if (isLoginSuccess(response)) {
+        // Follow same-host redirects like the browser would (plain
+        // GETs; the credential request already happened exactly once).
+        var current = response
+        repeat(3) {
+            val location = current.header("Location") ?: return@repeat
+            if (current.code !in 300..399 || location.contains("://")) {
+                return@repeat
+            }
+            val target = LoginSchemeDetector.resolvePath(location, path)
+            val next = try {
+                http.request(
+                    "GET", target,
+                    headers = panelHeaders(path),
+                    retryOnStaleConnection = false,
+                    readTimeoutMs = 8_000,
+                )
+            } catch (e: IOException) {
+                diag.note(
+                    "redirect follow: GET " +
+                        LoginDiagnostics.cleanPath(target) +
+                        " -> " + failureKind(e),
+                )
+                return@repeat
+            }
+            diag.note(
+                "redirect follow: GET " +
+                    LoginDiagnostics.cleanPath(target) + " -> HTTP " +
+                    next.code + ", " + next.bodyBytes.size + " bytes, " +
+                    "shape: " + LoginDiagnostics.responseShape(
+                        next.body, next.header("Location"),
+                    ),
+            )
+            current = next
+        }
+        if (isLoginSuccess(current)) {
             loggedIn = true
             lastLoginDiagnostics = diag.render()
             return
@@ -322,27 +409,48 @@ class RouterClient(
         // there may misjudge a successful login. Follow it (plain
         // GETs, same session cookie, no second credential attempt)
         // and verify the session before deciding.
-        if (isWaitingPage(response)) {
-            if (followWaiting(response, diag)) {
+        if (isWaitingPage(current)) {
+            if (followWaiting(current, diag)) {
                 loggedIn = true
                 lastLoginDiagnostics = diag.render()
                 return
             }
         }
-        parseLockout(response.body)?.let { fail(it, diag) }
+        if (!isLoginFailurePage(current) && !isWaitingPage(current) &&
+            current.code in 200..299 && current.body.isNotBlank()
+        ) {
+            // Ambiguous landing (not success shape, not login form,
+            // not Waiting): verify the session with landing GETs
+            // before declaring rejection.
+            if (followWaiting(current, diag)) {
+                loggedIn = true
+                lastLoginDiagnostics = diag.render()
+                return
+            }
+        }
+        parseLockout(current.body)?.let { fail(it, diag) }
         fail(RouterException.BadCredentials(detail), diag)
+    }
+
+    /** Login form returned = attempt rejected (LoginTimes counts it). */
+    private fun isLoginFailurePage(response: HttpResponse): Boolean {
+        val body = response.body
+        return body.contains("txt_Password") ||
+            (body.contains("PassWord") && body.contains("login.cgi", true))
     }
 
     private fun isLoginSuccess(response: HttpResponse): Boolean {
         val sid = http.cookieHeader()?.contains("sid=") == true
         val body = response.body
         val location = response.header("Location").orEmpty()
-        val loginFormAgain = body.contains("txt_Password") ||
-            (body.contains("PassWord") && body.contains("login.cgi", true))
+        if (isLoginFailurePage(response) || isWaitingPage(response)) {
+            return false
+        }
         return sid || body.contains("<frameset", ignoreCase = true) ||
             location.contains("index.asp") ||
-            (body.contains("index.asp") && !loginFormAgain &&
-                !isWaitingPage(response))
+            body.contains("index.asp") ||
+            body.contains("logout", ignoreCase = true) ||
+            body.contains("<frame", ignoreCase = true)
     }
 
     private fun isWaitingPage(response: HttpResponse): Boolean {
@@ -452,6 +560,16 @@ class RouterClient(
                     ),
             )
             if (isLoginSuccess(next)) return true
+            if (next.code in 200..299 && next.body.length > 200 &&
+                !isWaitingPage(next) && !isLoginFailurePage(next) &&
+                (target.contains("index", true) ||
+                    target.contains("frame", true) ||
+                    target.contains("main", true))
+            ) {
+                // Landing page answered with real content and no
+                // login form: session is authenticated.
+                return true
+            }
             if (next.body.contains("txt_Password") ||
                 (next.body.contains("PassWord") &&
                     next.body.contains("login.cgi", ignoreCase = true))
@@ -762,6 +880,11 @@ class RouterClient(
     }
 
     private fun looksLikeLoginPage(body: String): Boolean {
+        if (body.contains("txt_Password") &&
+            body.contains("txt_Username")
+        ) {
+            return true
+        }
         val hasPasswordField = body.contains("PassWord") &&
             (body.contains("login.cgi") || body.contains("GetRandCount"))
         val hasLoginForm = body.contains("login.cgi") && body.contains("UserName")

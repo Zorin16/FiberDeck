@@ -648,3 +648,24 @@ logs in as telecomadmin but feature-detects anyway.
   names). One paste is enough to implement the exact recipe.
   Confidence gate unchanged: proven recipe or zero attempts.
   Login unconfirmed until v1.0.9 retest.
+
+- v1.1.0 (2026-12-30): BREAKTHROUGH. v1.0.9 skeleton diagnostics
+  (zero attempts sent) revealed the real mechanism — cookie-tid:
+  SubmitForm expires the existing cookie, sets
+  `Cookie=tid=MD5("" + cnt) + MD5(Username.value + cnt) +
+  MD5(MD5(Password.value) + cnt) + ":" + "Language:" + Language +
+  ":" + "id=-1;path=/"` where cnt = GetRandCnt() (4-digit number
+  embedded in the page), disables the inputs, then
+  `window.location.replace('/login.cgi')`. No form element, no
+  POST, no token endpoint. MD5() is the page wrapper over
+  hex_md5 (lowercase hex; parser checks for toUpperCase).
+  Failure returns to the login page with LoginTimes > 0
+  (LoadFrame/setErrorStatus). The app parses the cookie
+  expression tree from the page JS and evaluates it exactly;
+  unproven expression or unreadable nonce = zero attempts.
+  The tid cookie is the session cookie: it stays in the jar for
+  all feature requests and router Set-Cookie updates merge in.
+  Skeleton masking bug fixed: regex matched across concatenated
+  literals and masked the cookie expression as a 72-char string;
+  literals are now tokenized and judged individually.
+  Login unconfirmed until v1.1.0 retest.
