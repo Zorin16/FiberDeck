@@ -1,0 +1,495 @@
+# FiberDeck — HG8245 Panel Protocol Notes
+
+How FiberDeck talks to the router, what is verified, and what is still a
+guess. Confidence: **HIGH** = multiple independent public sources agree;
+**MEDIUM** = one credible source; **LOW** = inferred / screenshot-only /
+unverified for the plain old red-top-menu HG8245.
+
+**Scope warning:** almost no public source documents the *plain* HG8245 at
+protocol level. Most exact paths/constructors come from HG8245H, HG8145V5,
+EG8145V5, HS8145C5, EG8041V5 or HG8245X6 firmware. They are strong
+candidates, but every path and field order needs on-device capture against
+the user's unit before being treated as confirmed for that firmware.
+FiberDeck therefore feature-detects every page at runtime and degrades to
+an honest "unavailable / could not read" state instead of crashing or
+inventing values.
+
+## 1. Login
+
+### Token + login sequence — HIGH (general scheme)
+
+1. `POST /asp/GetRandCount.asp`, empty body → one-time token as plain text,
+   prefixed with a BOM (strip leading U+FEFF / EF BB BF and whitespace).
+   GET also works on some firmware (HG8245H gist); POST is what captured
+   browser logins do, so FiberDeck POSTs.
+2. `POST /login.cgi`, `application/x-www-form-urlencoded`, fields:
+   - `UserName=<username>`
+   - `PassWord=<base64(password)>` — standard base64, not hashed, on most
+     firmware. Caveat (MEDIUM): some older firmware reportedly uses
+     MD5/SHA256-hex instead; plain HG8245 is exactly that risk case.
+     Verify on device; never retry-loop (lockout below).
+   - `Language=english`
+   - `x.X_HW_Token=<token>`
+3. Success sets session cookie and returns a page referencing `index.asp`.
+
+### Headers / cookies
+
+- Session cookie is literally named `Cookie`, value like
+  `sid=<hex>:Language:english:id=1` (HIGH for `sid` inside a `Cookie`
+  cookie; exact suffix MEDIUM).
+- Some captures send a pre-login `Cookie=body:Language:<lang>:id=-1` on the
+  login POST only (MEDIUM, one capture); minimal scripts send none and
+  succeed. FiberDeck sends none initially.
+- `Origin`/`Referer` browser headers are not universally required (HIGH);
+  FiberDeck sends them as harmless insurance for the old panel.
+- Write-operation CSRF token is a *different* token (`GetRandToken.asp`,
+  possibly `/html/ssmp/common/GetRandToken.asp`, MEDIUM) and/or an
+  `onttoken` hidden field embedded in form pages. Needed from Batch 2.
+
+### Token bound to TCP connection? — disputed, firmware-specific
+
+- HG8245X6 capture: yes — token fetch and login must share one socket,
+  separate connections silently rejected (MEDIUM, detailed single source).
+- HG8145V5 / HG8245H scripts use separate connections successfully (HIGH
+  for those firmwares).
+- FiberDeck uses one persistent raw socket for the pair, satisfying both.
+
+### Success / failure detection
+
+Success = `Set-Cookie` containing `sid=` and/or body containing
+`index.asp`; failure = login page again, no `sid` (MEDIUM-HIGH combined
+heuristic). No distinct HTTP error code is documented.
+
+### Lockout — design for the strictest
+
+- Newer Huawei ONT docs: locked **1 minute after 3 consecutive** wrong
+  logins; idle logout after **5 minutes** (HIGH for newer firmware).
+- HG8245X6 TTNET2: 5 strikes, seconds-scale cooldown; login page exposes
+  `errloginlockNum` / `LockLeftTime` / `LoginTimes` variables (MEDIUM).
+- Plain HG8245 threshold unknown (LOW; assume 3 strikes / ~1 minute).
+- App rule: **one login attempt per user action, never auto-retry
+  credentials**, surface `LockLeftTime` when present.
+
+### Session behaviour
+
+- **Single admin session (HIGH):** logging in ends any other session of
+  that account (browser panel ↔ FiberDeck kick each other). Disclosed in
+  the login UI.
+- Idle timeout ~5 min on newer firmware (MEDIUM); assume similar.
+- Logout endpoint: **unknown** (LOW) — tools log out but no source gave
+  the exact path. Do not guess; capture the panel's Logout href on device.
+  FiberDeck currently just closes the socket locally.
+- Expiry detection (LOW, inferred): an authenticated `.asp` request
+  returns the login page (contains `login.cgi` + `UserName`/`PassWord`
+  fields) instead of data → treat as expired, re-login **once**.
+
+## 2. Status pages
+
+### General format — HIGH
+
+Pages embed data as JS constructor arrays, e.g.
+`var UserDevinfo = new Array(new USERDevice(...),...,null);`, often with a
+`function Name(field1, field2, ...)` declaration naming fields in order.
+String values may contain `\xHH` hex escapes that must be decoded.
+Constructor argument order "often differs slightly" between ISP firmwares
+(HIGH as a risk) — parse defensively, map by position + content shape.
+
+### Connected / user devices — best documented
+
+- Prime with `GET /html/bbsp/common/lanuserinfo.asp` (some firmware only
+  refreshes device state after this), then
+  `GET|POST /html/bbsp/common/GetLanUserDevInfo.asp` (HIGH paths/format).
+- `USERDevice` field order (MEDIUM-HIGH):
+  `Domain, IpAddr, MacAddr, Port, IpType, DevType, DevStatus, PortType,
+  Time, HostName, IPv4Enabled, IPv6Enabled, DeviceType`
+  - `Port` e.g. `SSID1` (Wi-Fi) or LAN port name; `DevStatus`
+    `Online`/`Offline`; `Time` = online duration (MEDIUM); `DevType`
+    semantics unclear (values like DHCP/Static seen; LOW).
+  - No lease-time and no byte-counter fields in this constructor.
+- Lease info may come from `GetLanUserDhcpInfo` (MEDIUM it exists on
+  EG8041V5; full path/fields LOW).
+- Plain HG8245's Status menu (manual/screenshot) lists WAN, VoIP, WLAN,
+  Eth Port, DHCP, Optical, Battery, Device Information, Remote Manage —
+  possibly **no** User Device page at all (MEDIUM). If
+  `GetLanUserDevInfo.asp` 404s on the user's unit, Batch 2 must fall back
+  to DHCP info + WLAN associated-device lists.
+
+### Device information
+
+- Old plain HG8245 UI fields (MEDIUM): Product Name, Description, Mac,
+  Hardware Version, Software Version, ONT Registration Status. No CPU/mem/
+  SN/uptime on that screenshot (newer models add all of those).
+- Exact `.asp` path unverified (LOW). Candidates FiberDeck tries:
+  `/html/ssmp/deviceinfo/deviceinfo.asp`, `/html/status/deviceinfo.asp`,
+  `/html/bbsp/common/deviceinfo.asp`, `/deviceinfo.asp` (one source claims
+  the last exposes `var OntSN = '...'` pre-auth on newer ONTs, LOW).
+  `stDeviceInfo(...)` constructor seen on EG8041V5 (MEDIUM, field order
+  unknown). FiberDeck parses label/value tables + `OntSN`.
+
+### WAN information
+
+- Old manual UI fields (HIGH): connection status, IP acquisition mode,
+  IP address, subnet mask. Gateway/DNS/VLAN/uptime/bytes not documented
+  for plain HG8245 (LOW).
+- Newer firmware (HIGH): names like `2_INTERNET_R_VID_200`, Connected/
+  Disconnected, VLAN/Priority, public IPv4, PPPoE username.
+- Exact path/constructor unverified (LOW). Candidates tried:
+  `/html/bbsp/waninfo/waninfo.asp`, `/html/status/waninfo.asp`,
+  `/html/bbsp/common/waninfo.asp`, `/html/bbsp/wan/waninfo.asp`.
+  FiberDeck maps any `*Wan*` constructor args by content shape
+  (name/status/IP shapes) and falls back to label/value tables.
+
+### Optical information
+
+- UI fields (HIGH): Optical Signal Sending Status, TX Optical Power
+  (dBm, ref 0.5–5), RX Optical Power (dBm, ref −27 to −8), Working
+  Voltage (mV, ref 3100–3500), Bias Current (mA, ref 0–90), Working
+  Temperature (°C, ref −10..+85). Newer panels add OLT info.
+- Exact path unverified (LOW). Candidates tried:
+  `/html/ssmp/opticinfo/opticinfo.asp`, `/html/status/opticinfo.asp`,
+  `/html/bbsp/common/opticinfo.asp`, `/html/ssmp/opticalinfo/opticalinfo.asp`.
+  Parsed from label/value tables.
+
+### Ethernet / DHCP / WLAN information
+
+- Eth Port Information UI: duplex, speed, status per port (HIGH fields;
+  path LOW). No byte counters mentioned in the old manual.
+- DHCP Information page exists in the old menu (HIGH); fields LOW.
+- WLAN Information page exists (HIGH); newer firmware shows per-SSID
+  enable/channel and associated clients with RSSI/link rate
+  (`stAssociatedDevice` on EG8041V5, MEDIUM). Plain HG8245: 2.4GHz,
+  up to 4 SSIDs.
+
+## 3. Traffic counters
+
+- **Per-client/per-device byte counters do NOT exist on this firmware
+  family (HIGH).** Live-tested HS8145C5 dashboard: stock ISP modems count
+  exact bytes for (1) whole WAN connection, (2) each Wi-Fi SSID, (3) each
+  LAN port — not per phone sharing an SSID. The `USERDevice` constructor
+  corroborates (no byte fields). FiberDeck must never promise per-device
+  usage; at best attribute an SSID/port total when one device uses it, or
+  show an explicitly-labelled estimate. (Spec already says this.)
+- **WAN counters on newer firmware (MEDIUM/HIGH):** `new WaninfoStats(...)`
+  and `new stPacketInfo(...)` on `.asp` status pages; 32-bit counters wrap
+  at 4 GiB — diff with wrap handling for live bandwidth. Exact page/field
+  order LOW.
+- **SSID / LAN-port counters (MEDIUM newer; LOW plain HG8245):** per-SSID
+  and per-port bytes/packets/errors on newer units; old manual's Eth/WLAN
+  pages describe only status/speed/duplex.
+- SSH WAP CLI `display bbsp stats wan` gives `BytesSent`/`BytesReceived`
+  on HG8245H5 (MEDIUM); plain HG8245 SSH availability unknown (LOW).
+  Possible later fallback, not Batch 1.
+
+## 4. Config pages (Batch 2/3 inputs)
+
+Headline: public sources do not index most exact `.asp` paths for the old
+red-menu HG8245, but the mechanism is shared family-wide — the panel is a
+thin layer over a TR-098 tree (`InternetGatewayDevice.…`, Huawei `X_HW_`
+extensions). **Strategy: discovery-driven.** After login, fetch the
+menu/frame pages, extract real page URLs, then parse each page's own JS
+for constructor signatures and `set.cgi?x=…` action strings instead of
+hard-coding guessed paths. FiberDeck already harvests `.asp` links from
+`/index.asp` and merges them into its candidate lists.
+
+### Common write protocol — HIGH
+
+- `POST add.cgi` / `set.cgi` / `del.cgi` relative to the page's directory,
+  query `?x=<tree path>&RequestFile=<page path>`, body `x.<Field>=<value>`
+  plus `x.X_HW_Token=<token>`. Add = parent collection path; edit/enable =
+  instance path; delete names the instance (exact delete format LOW).
+- Second object rides along as `&y=<tree path>` with `y.<Field>=…`
+  (verified in save+reboot).
+- Token: every form page embeds hidden `onttoken` (id `onttoken` /
+  `hwonttoken`); scrape from the form page, send as `x.X_HW_Token`, fetch
+  fresh per write (MEDIUM single-use-ish). `GetRandToken.asp` on newer
+  firmware (MEDIUM).
+- Reads: constructor rows, first arg usually the instance tree path
+  (`Domain`), `\xHH`-escaped strings, arrays end with `null`. Parse
+  signature + calls generically; field order varies (HIGH).
+- Write response returns the RequestFile page (403 on bad token/session);
+  success is not signalled — **read back to confirm** (MEDIUM).
+- Config changes may need `…X_HW_DEBUG.SSP.DBSave` to survive reboot on
+  some firmware (MEDIUM); panel Apply usually persists — verify.
+
+### WLAN basic/security
+
+- Menus (HIGH): WLAN → WLAN Basic / Advanced Configuration (red menu).
+  Basic fields: Enable WLAN, per-SSID name/enable/broadcast/WMM/max
+  clients, Authentication Mode, Encryption Mode, WPA PreSharedKey,
+  group-key interval, Enable WPS + mode. Advanced: channel (auto/1–13),
+  TX power %, mode b/g/n, width 20/40, regulatory domain.
+- Tree (HIGH): `InternetGatewayDevice.LANDevice.1.WLANConfiguration.<n>`
+  (n=1 SSID1 2.4GHz) fields `Enable`, `SSID`, `SSIDAdvertisementEnabled`,
+  `BeaconType` (`11i`=WPA2), `WPAEncryptionModes`/`IEEE11iEncryptionModes`,
+  `WPAAuthenticationMode`/`IEEE11iAuthenticationMode` (`PSKAuthentication`),
+  `Channel`, `AutoChannelEnable`, `ChannelBandwidth`, `RegulatoryDomain`.
+  Radio master likely `…LANDevice.1.X_HW_WlanEnable` (MEDIUM).
+- Password (HIGH): `…WLANConfiguration.<n>.PreSharedKey.1.KeyPassphrase`;
+  page JS objects `stPreSharedKey`/`stWEPKey`/`stWpsPin` (MEDIUM) — the
+  basic page leaks keys in source, handle with care, never log.
+- Write shape (MEDIUM/LOW): `set.cgi?x=…WLANConfiguration.1` +
+  `x.Enable/x.SSID/x.BeaconType…`, key via `&y=…PreSharedKey.1` +
+  `y.KeyPassphrase` (copy exactly what page JS sends). Page path LOW.
+- Guest = enable SSID2–4 (MEDIUM); no dedicated guest feature, client
+  isolation undocumented (LOW). WPS wire field LOW. Scheduled Wi-Fi
+  shutdown is newer-firmware only (MEDIUM); assume absent, app-timer
+  fallback.
+
+### WLAN MAC filter (block = disconnect from Wi-Fi)
+
+- Menu (HIGH): Security → WLAN MAC Filter Configuration. Fields: enable,
+  global Blacklist/Whitelist mode, entries SSID Index + Source MAC.
+  Mode switch may clear rules (MEDIUM).
+- Feasibility proven by hg-router (HIGH); wire endpoint/fields LOW
+  (likely `X_HW_Security…` list, `add.cgi`/`del.cgi`). Distinct from
+  plain LAN MAC filtering, which blocks internet not association.
+
+### IP filter (block internet, stay connected)
+
+- Verified (HIGH, HG8245H gist): page `html/security/ipincoming.asp`;
+  `POST html/security/set.cgi?x=InternetGatewayDevice.X_HW_Security&
+  RequestFile=html/security/ipincoming.asp`, body `x.IpFilterInRight=0|1`
+  + token, Referer = page. Semantics of `IpFilterInRight` (enable vs
+  right/mode) MEDIUM — determine on device. Outgoing twin
+  `ipoutgoing.asp`/`IpFilterOutRight` expected (LOW).
+- Rule UI (HIGH newer): mode Blacklist/Whitelist/Hybrid, protocol,
+  priority, direction, LAN start/end IP + port, WAN IP + port, action.
+- Recipe (MEDIUM): static-reserve device IP, outgoing blacklist rule
+  LAN start=end=device IP, protocol ALL. Rule-list object/field names
+  LOW — harvest from page JS.
+
+### LAN / DHCP
+
+- Menus (HIGH): LAN → DHCP Server Configuration; LAN → DHCP Static IP
+  Configuration.
+- Tree (HIGH): `…LANDevice.1.LANHostConfigManagement` —
+  `DHCPServerEnable`, `MinAddress`, `MaxAddress`, `DHCPLeaseTime`,
+  `SubnetMask`, `DNSServers`, `IPRouters`.
+- Static reservation (HIGH, verified):
+  `POST /add.cgi?x=InternetGatewayDevice.LANDevice.1.
+  LANHostConfigManagement.DHCPStaticAddress` body
+  `x.Yiaddr=<ip>&x.Chaddr=<mac>&x.Enable=1&x.X_HW_Token=…`.
+  Edit/delete on `…DHCPStaticAddress.<i>` (MEDIUM).
+
+### Port mapping / DMZ / UPnP / DDNS
+
+- Menu (HIGH): Forward Rules → Port Mapping Configuration;
+  **telecomadmin-only** (hidden for root). Fields: enable, WAN Name,
+  protocol, start/end external/source/internal ports, mapping name,
+  internal host.
+- Tree (HIGH generic, MEDIUM Huawei):
+  `…WANDevice.1.WANConnectionDevice.<i>.WANPPPConnection.<j>.
+  PortMapping.<k>` — `PortMappingEnabled`, `PortMappingProtocol`,
+  `ExternalPort`, `InternalPort`, `InternalClient`,
+  `PortMappingDescription`, `RemoteHost`. Range extensions + WAN-name
+  mapping LOW; constructor Domains carry the truth. CGNAT (possible on
+  7 Star local net) makes external forwarding moot (HIGH).
+- DMZ: UI HIGH, wire LOW. UPnP (MEDIUM-HIGH):
+  `set.cgi?x=InternetGatewayDevice.X_HW_MainUPnP`, `x.Enable=0|1`.
+  DDNS: UI HIGH on H-class, presence/wire on plain HG8245 LOW.
+
+### Parental control
+
+- Likely **absent** on plain HG8245 (arrived ~V300R015); Security → URL
+  Filter instead (MEDIUM). Where present: templates (name, validity,
+  per-weekday allowed windows, URL blacklist/whitelist) bound to devices
+  by MAC (HIGH UI); wire LOW. Fallback: app timer toggling IP/MAC filter.
+
+### System tools
+
+- Reboot (HIGH): `POST <dir>/set.cgi?x=InternetGatewayDevice.
+  X_HW_DEBUG.SMP.DM.ResetBoard&RequestFile=<page>`, body token only.
+  Save+reboot adds `x=…SSP.DBSave&y=…ResetBoard`; save-only `SSP.DBSave`.
+- Factory restore: page candidates `html/management/reset.asp` etc.;
+  exact `x=` object LOW. Destructive — gate hard.
+- Modify login password: UI HIGH (old/new/confirm, current account),
+  wire LOW; may be base64 like login (LOW guess).
+- Config backup (HIGH): page `html/management/cfgfile.asp`;
+  download `POST cfgfiledown.cgi?&RequestFile=html/management/cfgfile.asp`
+  + token → XML (possibly encrypted); upload
+  `POST cfgfileupload.cgi?RequestFile=html/management/reset.asp&
+  FileType=config&RequestToken=…` multipart field `browse` + `onttoken`,
+  then reboot. Admin-only (`curUserType == '0'`).
+- User Log: menu HIGH, path/format LOW.
+- Firewall level / DoS: newer firmware (MEDIUM), wire LOW.
+- ACL precise access (HIGH, newer): `html/bbsp/portacl/newacl.asp`,
+  `set.cgi?x=…X_HW_Security.AclServices.AccessControl.List.<i>` with
+  `x.Priority/x.SrcPortName/x.ServicePort/x.SrcPortType/x.SrcIp/x.Mode`
+  (0=Permit).
+
+### Accounts
+
+root: Status, WLAN basic/advanced, MAC filters, own password, reboot
+(MEDIUM). telecomadmin additionally: WAN, Forward Rules, config
+download/upload, firmware, ACL, most Security (HIGH/MEDIUM). FiberDeck
+logs in as telecomadmin but feature-detects anyway.
+
+## 5. Firmware-family differences
+
+- **Old red top-menu (plain HG8245):** minimal Status menu, no Home Page
+  diagram, possibly no User Device page, no CPU/mem. Manual WAN fields
+  minimal.
+- **Newer blue side-menu (HG8245H/H5/W5, HG8145V5, EG8145V5, HS8145C5):**
+  Home Page + System Information, CPU/mem, SN, packet stats,
+  `WaninfoStats`/`stPacketInfo`, documented 3-strike lockout + 5-min idle.
+- Login core is shared (HIGH); token-connection binding, lockout count,
+  password encoding, `.asp` paths and constructor order vary by ISP
+  firmware (HIGH as a risk).
+
+## 6. On-device capture checklist (first user test)
+
+1. Does login succeed with base64 `PassWord` on the plain HG8245?
+2. Which candidate paths return real pages (device/WAN/optical/devices)?
+3. Does `GetLanUserDevInfo.asp` exist, and is the `USERDevice` order as
+   documented?
+4. Lockout threshold/duration; `LockLeftTime` present?
+5. Logout link href; session-expiry response shape.
+6. Any packet counters (`WaninfoStats`/`stPacketInfo`) anywhere?
+7. Config page paths + write tokens (Batch 2/3 features).
+
+## 7. Batch 2 implementation notes (compiled only, not device-verified)
+
+- Write engine (`router/PanelWrite.kt` + `DeviceControlClient.kt`): form
+  page fetch → scrape `onttoken`/`hwonttoken` (GetRandToken endpoints as
+  fallback) → POST `add/set/del.cgi` with `x.X_HW_Token` → **read back**
+  the same page. Results are typed Confirmed / SentButUnconfirmed /
+  Unavailable / Failed; Confirmed requires read-back evidence. A write
+  POST is never resent on a stale socket or after session expiry.
+- WLAN MAC filter: fully discovery-driven (menu-link discovery incl.
+  second-level menu/frame pages, page must identify as WLAN + MAC
+  filter; a LAN MAC filter page is rejected with its own reason).
+  Entry MAC/SSID/enable fields and add collection come from constructor
+  signatures, `addParameter('x.…')` hints and `add.cgi` action strings;
+  unidentifiable fields → Unavailable, no guessed write. Whitelist mode
+  is never added to (would allow the device and risk kicking others);
+  mode switch only when the page's own select options give the
+  blacklist value. Delete uses the entry instance Domain.
+- IP filter: outgoing page preferred, verified incoming page fallback;
+  rule LAN-IP/protocol fields discovery-driven; static reservation
+  first; enable via verified `html/security/set.cgi` +
+  `x.IpFilterInRight=1` (outgoing twin `IpFilterOutRight` LOW),
+  semantics still unverified and disclosed in UI/results. Unblock
+  deletes the rule only, leaving the global filter and reservation.
+- DHCP reservation add uses the verified `/add.cgi` endpoint exactly;
+  edit/delete use the instance Domain from the reservations page.
+  Validation: inside LAN subnet (mask read from DHCP page, /24 assumed
+  and disclosed otherwise), not gateway/network/broadcast, conflicts
+  with existing reservations reported before sending.
+- Still to capture on device: real MAC/IP filter page paths, field
+  names, mode/enable value mappings, delete format, IpFilterInRight
+  semantics, whether writes persist across reboot without DBSave.
+
+## 8. Batch 3 implementation notes (compiled only, not device-verified)
+
+- Wi-Fi control (`router/WifiControl.kt` + `WifiControlClient.kt`):
+  WLAN basic/advanced pages discovery-driven (menu links ranked by
+  keyword, then static guesses; page must identify itself — MAC-filter
+  and associated-device pages are rejected). SSID rows are
+  `…WLANConfiguration.<n>` constructor rows; password rows are
+  `…PreSharedKey.1.KeyPassphrase`, held in memory only, redacted from
+  toString, never logged/persisted, revealed only on explicit tap.
+  Writes reuse the Batch 2 engine: only changed fields, password as
+  the `y=` object, field names from constructor signatures /
+  `addParameter` hints / select options; unidentifiable fields →
+  Unavailable, no guessed write. Read-back confirms; SSID/password/
+  radio changes drop this phone off Wi-Fi, so an unreadable read-back
+  is SentButUnconfirmed with rejoin guidance (read retries ×3 for
+  radio retune, write never resent). Guest = SSID2; only one instance
+  → honest unavailable; no documented client isolation, disclosed.
+  Radio target `LANDevice.1` + page-named WlanEnable field (MEDIUM);
+  radio-off warns the app cannot turn it back on over Wi-Fi.
+- QR: `WIFI:T:WPA;S:…;P:…;;` with `\ ; , : "` escaping, ZXing core
+  3.5.3 (cached dependency, R8-stripped), share via FileProvider PNG
+  in app cache (one rolling file). Password visible only behind
+  explicit reveal; dialog warns the QR contains the password.
+- Channel scan is phone-side (WifiManager): API 33+
+  NEARBY_WIFI_DEVICES (neverForLocation), API 29-32 fine location +
+  location services, scan-throttle and cached-result age surfaced
+  honestly. Congestion scoring over channels 1-13 with overlap
+  spread, own SSIDs excluded, recommendation among 1/6/11 with a
+  stay-if-nearly-as-clear rule; apply goes through the confirmed
+  channel write path.
+- Reboot: system-tools page discovery for token/RequestFile, POST
+  `set.cgi?x=…X_HW_DEBUG.SMP.DM.ResetBoard` (HIGH) sent exactly once;
+  fallback token from another identified form page. Then reachability
+  probing (TCP + `GET /`, no login attempts) up to 3 min, one
+  re-login on return, honest timeout. Never resends.
+- Modify login password: form fields + plain-vs-base64 encoding
+  discovered from page JS; unknown encoding → Unavailable (a guessed
+  write could lock the user out). Sent change is verified by exactly
+  one login with the new password; only then is the encrypted stored
+  profile updated. Unverified → manual profile-update offer.
+- Parental/URL-filter/scheduled-Wi-Fi: feature-detected; if present,
+  templates read + enable toggle with read-back (create/edit stays in
+  panel). If absent (expected), honest unavailable card plus opt-in
+  app-side schedule fallback (default off): JobScheduler 15-min job
+  toggling Batch 2 IP-filter blocks for selected devices in a daily
+  window (overnight supported). Disclosed: phone must stay powered
+  on home Wi-Fi, each change logs in (single-session kick), ~15-min
+  lag. Bad/locked credentials disable it with a notification.
+- Still to capture on device: real WLAN basic/advanced page paths
+  and field spellings, radio object, whether SSID/password writes
+  need DBSave to persist, modify-password encoding, system-tools
+  page path, parental presence.
+
+## 9. Batch 4 implementation notes (compiled only, not device-verified)
+
+- Traffic counters (`router/TrafficCounters.kt` + `TrafficClient.kt`):
+  discovery probes menu-linked status pages first (keyword match), then
+  static candidates, bounded at 16 pages, sequential on the single
+  session. Constructor rows are parsed by signature field names
+  (BytesReceived/Sent, Rx/TxBytes, packets); known counter constructors
+  without a signature fall back to TR-098 Stats order and are flagged
+  `mappingAssumed` in the UI; label-table bytes are a last resort.
+  Scope/id from domain (WLANConfiguration.n = SSIDn,
+  LANEthernetInterfaceConfig.n = LANn, WAN name). No counters found =
+  honest unavailable card listing every page checked and its outcome;
+  per-device usage is never invented (attribution only as an explicitly
+  labelled SSID/port total when exactly one known device uses it).
+  32-bit wrap unwrapped only when plausible (previous in upper half,
+  delta < 2^31); otherwise treated as reset/reboot with unknown bytes.
+- Live bandwidth: ~2 s polling only while the Bandwidth segment is
+  visible and app foregrounded; stops on leave/background/error.
+  Polling never re-logs in after session expiry (would kick the other
+  session); Resume refreshes once, then polling waits for that login.
+  One opportunistic counter read after connect/refresh feeds usage
+  history; full discovery at most once per session.
+- Usage history (`data/UsageHistory.kt`): samples only from real
+  counter deltas, coalesced per minute, capped at 4000; gaps flagged,
+  resets recorded as unknown (never zero), daily 7 / monthly 6 buckets,
+  clear-history in UI. Totals are a floor (only periods FiberDeck read
+  counters), disclosed in UI.
+- Speed test (`data/SpeedTest.kt`): Cloudflare public measurement
+  endpoints (developers.cloudflare.com/network-quality docs, checked
+  2026-12-30): `GET /__down?bytes=N`, `POST /__up?bytes=N`, latency via
+  `__down?bytes=0`, parallel streams over t0-t3 hosts, ramp rounds that
+  stop once a round takes ~2.5 s, cancel disconnects. Labelled as this
+  phone's link; data-usage warning (~60-90 MB) before starting.
+- Ping (`data/PingTest.kt`): `/system/bin/ping -n -i 1 -W 2` parsed
+  line-by-line with sequence-gap loss samples; TCP-connect fallback
+  explicitly labelled when no usable ping binary. Host validated.
+- Settings: theme system/light/dark (dynamic color kept), biometric
+  app lock via platform BiometricPrompt (AndroidX Biometric not in
+  local cache; API 26-27 report unavailable, device-credential fallback
+  always allowed, relock after 60 s background, default off, enabling
+  and disabling both require auth), background alert/schedule toggles
+  surfaced, about/version. Urdu toggle NOT shipped: UI strings are not
+  extracted yet, so it would be half-translated; Settings says so.
+- OTA (`data/OtaUpdater.kt`): repo is the single constant
+  `OtaConfig.GITHUB_REPO = "Zorin16/FiberDeck"` (repo lands Batch 5;
+  until then checks fail honestly with "no release found", never
+  "up to date"). API latest + rate-limit redirect fallback, tag vs
+  BuildConfig.VERSION_NAME compare, `FiberDeck-v<version>.apk` asset
+  download with progress to cache, FileProvider install +
+  REQUEST_INSTALL_PACKAGES handling. Manual check in Settings,
+  automatic on launch throttled to 24 h, update dialog when found.
+- Widget (`widget/FiberWidgetProvider.kt`): renders the app's last
+  saved snapshot (internet, devices online, fiber Rx, updated/stale
+  timestamp) and never logs in; app refreshes it after each snapshot;
+  system period 30 min. QS tiles (`tile/FiberTileServices.kt`):
+  dashboard tile + reboot tile that only opens the in-app reboot
+  confirmation (pending through login), never reboots directly.
+- Still to capture on device: whether any counter page exists on the
+  plain HG8245 and its constructor/field order, ping binary presence,
+  biometric prompt behaviour, widget/tile rendering, OTA against the
+  real repo once Batch 5 publishes it.

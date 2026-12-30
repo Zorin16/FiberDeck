@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FiberDeck launcher foreground: an amber fiber-light point radiating
+     signal arcs above the router deck slab, with port lights on the slab.
+     All shapes sit inside the adaptive-icon safe zone (centre 66dp). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Signal arcs rising from the fiber point at (54, 56). -->
+    <path
+        android:pathData="M39.5,43.5 A20.5,20.5 0 0,1 68.5,43.5"
+        android:strokeWidth="5"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.45"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M44,48 A14,14 0 0,1 64,48"
+        android:strokeWidth="5"
+        android:strokeColor="#FFFFFF"
+        android:strokeAlpha="0.75"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M48.6,52.4 A7.6,7.6 0 0,1 59.4,52.4"
+        android:strokeWidth="5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <!-- Fiber-light point: soft halo + amber core. -->
+    <path
+        android:fillColor="#FFC24B"
+        android:fillAlpha="0.35"
+        android:pathData="M54,56 m-8.5,0 a8.5,8.5 0 1,0 17,0 a8.5,8.5 0 1,0 -17,0" />
+    <path
+        android:fillColor="#FFC24B"
+        android:pathData="M54,56 m-4.6,0 a4.6,4.6 0 1,0 9.2,0 a4.6,4.6 0 1,0 -9.2,0" />
+    <!-- Router deck slab. -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M31,67 h46 a5,5 0 0,1 5,5 v3 a5,5 0 0,1 -5,5 h-46 a5,5 0 0,1 -5,-5 v-3 a5,5 0 0,1 5,-5 z" />
+    <!-- Port lights on the slab. -->
+    <path
+        android:fillColor="#0B7FA8"
+        android:pathData="M38,73.5 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0" />
+    <path
+        android:fillColor="#2FB3D8"
+        android:pathData="M47,73.5 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0" />
+    <path
+        android:fillColor="#FFC24B"
+        android:pathData="M56,73.5 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0" />
+    <path
+        android:fillColor="#B9E7F5"
+        android:pathData="M65,73.5 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0" />
+    <path
+        android:fillColor="#B9E7F5"
+        android:pathData="M73,73.5 m-2.4,0 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0" />
+</vector>

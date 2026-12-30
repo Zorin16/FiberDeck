@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Talk to the router's local web panel on the home network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Detect whether we are on Wi-Fi and find the gateway address. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- Start a nearby-network scan for channel advice (Batch 3). -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <!-- New-device alerts (opt-in, default off; requested only when enabled). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Persist the opt-in periodic new-device check across reboots. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Nearby-network channel scan (Batch 3). API 33+ uses
+         NEARBY_WIFI_DEVICES without location; older versions require
+         location permission for scan results. Requested only when the
+         user opens the channel scan. -->
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="tiramisu" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission
+        android:name="android.permission.ACCESS_COARSE_LOCATION"
+        android:maxSdkVersion="28" />
+    <!-- Optional biometric app lock (Batch 4, default off). -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- In-app OTA updates: hand the downloaded APK to the installer
+         (Batch 4). The user still grants "install unknown apps" and
+         confirms every install in the system installer. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.FiberDeck"
+        android:usesCleartextTraffic="true">
+        <!-- Cleartext is required: the HG8245 panel is plain HTTP on the LAN
+             (192.168.100.1). FiberDeck only ever sends router credentials to
+             the user-configured gateway address on the local network. -->
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Wi-Fi QR image sharing via the system share sheet. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <!-- Opt-in app-side internet-block schedule (JobScheduler). -->
+        <service
+            android:name=".data.AppScheduleService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Opt-in periodic new-device check (JobScheduler, >= 15 min). -->
+        <service
+            android:name=".data.NewDeviceCheckService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Home-screen widget (Batch 4): renders the app's last saved
+             snapshot; never logs in to the router itself. -->
+        <receiver
+            android:name=".widget.FiberWidgetProvider"
+            android:exported="false"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/fiberdeck_widget_info" />
+        </receiver>
+
+        <!-- Quick Settings tiles (Batch 4): open the app; the reboot
+             tile opens the in-app confirmation, never reboots directly. -->
+        <service
+            android:name=".tile.FiberTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile"
+            android:label="@string/tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="false" />
+        </service>
+        <service
+            android:name=".tile.FiberRebootTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile"
+            android:label="@string/tile_reboot_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="false" />
+        </service>
+    </application>
+</manifest>

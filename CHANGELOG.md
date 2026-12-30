@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to FiberDeck are documented here. Versions follow the
+GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
+updater compares against.
+
+## [1.0.0] — 2026-12-30
+
+First release. Made by Zayn Stark.
+
+A Material 3 control app for the Huawei HG8245 (plain model, 2.4 GHz,
+panel at 192.168.100.1), talking to the router's own web panel over home
+Wi-Fi. No cloud, no remote access; the router password stays encrypted on
+the phone.
+
+**Test-build status:** this release compiles clean and passes its unit
+tests, and it is signed for in-app OTA updates — but the router protocol
+was built from public HG-series panel documentation and has not yet been
+confirmed against a real HG8245. Screens feature-detect the firmware and
+show honest "unavailable" states instead of invented values. Router
+features count as working only after on-device testing.
+
+### Added
+- Login with auto-detected gateway, encrypted password storage, multiple
+  router profiles, and optional biometric app lock. One login attempt per
+  tap — never auto-retried, because the panel locks out after repeated
+  wrong passwords. Logging in ends any browser-panel session (the router
+  allows one admin session at a time).
+- Dashboard: internet status, WAN IP/gateway/DNS, model/firmware, optical
+  Rx/Tx power with health gauge, connected-device count, uptime if exposed.
+- Connected devices: name/IP/MAC, Wi-Fi/LAN, online state, duration, MAC
+  vendor, custom name/icon, search/sort, app-recorded seen history,
+  Wake-on-LAN, opt-in new-device notifications.
+- Blocking, both modes: WLAN MAC block (device leaves Wi-Fi) and IP-filter
+  internet block (device stays connected, no internet) with a fixed-IP
+  reservation so the rule sticks — each shown only when the firmware
+  exposes it, with read-back confirmation.
+- Wi-Fi control: SSID, password, radio on/off, channel, guest/second SSID,
+  QR-code sharing, nearby channel scan with best-channel suggestion.
+- Router tools: reboot with reconnect wait, login-password change verified
+  by re-login, DHCP leases, static IP reservations.
+- Traffic: live bandwidth graph and usage history from real firmware byte
+  counters when they exist — per-device usage does not exist on this
+  firmware and is never faked — plus speed test and ping test with graph.
+- Home-screen widget, Quick Settings tiles, Material You theming, and
+  in-app OTA updates from GitHub Releases.

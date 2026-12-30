@@ -1,0 +1,659 @@
+package app.fiberdeck.router
+
+import android.util.Base64
+import app.fiberdeck.router.Parsers.find
+import java.io.IOException
+import java.net.URLEncoder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/**
+ * Client for the HG-series web panel. There is no official API: this
+ * replicates the panel's own form submissions (see PROTOCOL.md for sources
+ * and confidence levels).
+ *
+ * Safety rules baked in:
+ *  - Exactly one login attempt per explicit call; never retry credentials
+ *    in a loop (the panel locks logins after a few failures).
+ *  - Token fetch + login POST share one TCP connection, because some
+ *    firmware binds the one-time token to the connection that fetched it.
+ *  - Every page fetch is feature-detected: a missing page yields
+ *    [PageResult.Unavailable], an unrecognized page [PageResult.Unparsed];
+ *    neither crashes nor fabricates values.
+ *  - Logging in here ends any other panel session for the same account
+ *    (single-session panel) — the UI discloses this.
+ */
+class RouterClient(
+    val host: String,
+    private val username: String,
+    private val password: String,
+) {
+    private val http = RouterHttp(host)
+    private val mutex = Mutex()
+
+    @Volatile
+    var loggedIn: Boolean = false
+        private set
+
+    fun close() {
+        http.close()
+        loggedIn = false
+    }
+
+    /**
+     * Reachability probe for the reboot wait (Batch 3): one fresh TCP
+     * connection, one `GET /`, true when anything HTTP-shaped answers.
+     * Never logs in (no credential attempts while the router boots) and
+     * never touches the session socket. False covers router still
+     * booting, phone not back on home Wi-Fi, and wrong gateway alike —
+     * the UI says so instead of guessing which.
+     */
+    suspend fun probePanel(): Boolean = withContext(Dispatchers.IO) {
+        try {
+            java.net.Socket().use { socket ->
+                socket.connect(java.net.InetSocketAddress(host, 80), 2_000)
+                socket.soTimeout = 2_000
+                socket.getOutputStream().write(
+                    "GET / HTTP/1.0\r\nHost: $host\r\n\r\n"
+                        .toByteArray(Charsets.US_ASCII),
+                )
+                val reader = socket.getInputStream().bufferedReader()
+                val firstLine = reader.readLine() ?: return@withContext false
+                firstLine.startsWith("HTTP/")
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // ---- login -----------------------------------------------------------
+
+    suspend fun login() = mutex.withLock {
+        withContext(Dispatchers.IO) { loginLocked() }
+    }
+
+    private fun loginLocked() {
+        // Fresh connection so token + login share one socket.
+        http.close()
+        http.clearCookies()
+        loggedIn = false
+        try {
+            val tokenResponse = http.request(
+                method = "POST",
+                path = "/asp/GetRandCount.asp",
+                headers = panelHeaders(refererPath = "/"),
+                body = ByteArray(0),
+                retryOnStaleConnection = false,
+            )
+            val token = tokenResponse.body
+                .trimStart('﻿', ' ', '\t', '\r', '\n')
+                .trim()
+            if (token.isEmpty() || token.contains('<')) {
+                throw RouterException.NotARouterPanel(host)
+            }
+            val form = listOf(
+                "UserName" to username,
+                "PassWord" to Base64.encodeToString(
+                    password.toByteArray(Charsets.UTF_8), Base64.NO_WRAP,
+                ),
+                "Language" to "english",
+                "x.X_HW_Token" to token,
+            ).joinToString("&") { (k, v) ->
+                "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+            }
+            val response = http.request(
+                method = "POST",
+                path = "/login.cgi",
+                headers = panelHeaders(refererPath = "/") +
+                    ("Content-Type" to "application/x-www-form-urlencoded"),
+                body = form.toByteArray(Charsets.UTF_8),
+                retryOnStaleConnection = false,
+            )
+            val sid = http.cookieHeader()?.contains("sid=") == true
+            val body = response.body
+            when {
+                sid || body.contains("index.asp") -> loggedIn = true
+                else -> {
+                    parseLockout(body)?.let { throw it }
+                    throw RouterException.BadCredentials()
+                }
+            }
+        } catch (e: RouterException) {
+            throw e
+        } catch (e: IOException) {
+            throw RouterException.Unreachable(host, e)
+        }
+    }
+
+    private fun parseLockout(body: String): RouterException.LockedOut? {
+        val lockSeconds = Regex("""LockLeftTime\s*=\s*"?(\d+)""")
+            .find(body)?.groupValues?.get(1)?.toLongOrNull()
+        val lockNum = Regex("""errloginlockNum\s*=\s*"?(\d+)""")
+            .find(body)?.groupValues?.get(1)?.toIntOrNull()
+        return when {
+            lockSeconds != null && lockSeconds > 0 -> RouterException.LockedOut(lockSeconds)
+            lockNum != null && lockNum > 0 -> RouterException.LockedOut(null)
+            body.contains("locked", ignoreCase = true) &&
+                body.contains("login", ignoreCase = true) -> RouterException.LockedOut(null)
+            else -> null
+        }
+    }
+
+    // ---- page fetching ---------------------------------------------------
+
+    private fun panelHeaders(refererPath: String): Map<String, String> = mapOf(
+        "Origin" to "http://$host",
+        "Referer" to "http://$host$refererPath",
+    )
+
+    /** GETs a panel page; throws SessionExpired if bounced to the login page. */
+    private fun fetch(path: String): HttpResponse {
+        val response = try {
+            http.request("GET", path, headers = panelHeaders("/index.asp"))
+        } catch (e: IOException) {
+            throw RouterException.Unreachable(host, e)
+        }
+        if (looksLikeLoginPage(response.body)) {
+            loggedIn = false
+            throw RouterException.SessionExpired()
+        }
+        return response
+    }
+
+    private fun looksLikeLoginPage(body: String): Boolean {
+        val hasPasswordField = body.contains("PassWord") &&
+            (body.contains("login.cgi") || body.contains("GetRandCount"))
+        val hasLoginForm = body.contains("login.cgi") && body.contains("UserName")
+        return hasPasswordField || hasLoginForm
+    }
+
+    /**
+     * Tries candidate paths for one feature in order. 404/empty/unparsed
+     * moves to the next candidate; session expiry and unreachable abort.
+     */
+    private fun <T> fetchFirst(
+        feature: String,
+        candidates: List<String>,
+        parse: (String) -> T?,
+    ): PageResult<T> {
+        var sawPage = false
+        for (path in candidates) {
+            val response = fetch(path)
+            if (response.code == 404 || response.body.isBlank()) continue
+            if (response.code !in 200..299) continue
+            sawPage = true
+            parse(response.body)?.let { return PageResult.Ok(it) }
+        }
+        return if (sawPage) {
+            PageResult.Unparsed(
+                "The $feature page loaded but FiberDeck could not read it on this firmware yet.",
+            )
+        } else {
+            PageResult.Unavailable(
+                "This firmware does not expose a $feature page to the $username account.",
+            )
+        }
+    }
+
+    // ---- snapshot --------------------------------------------------------
+
+    suspend fun snapshot(): RouterSnapshot = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (!loggedIn) loginLocked()
+            try {
+                snapshotLocked()
+            } catch (_: RouterException.SessionExpired) {
+                // Panel idle timeout (~5 min on newer firmware): one re-login.
+                loginLocked()
+                snapshotLocked()
+            }
+        }
+    }
+
+    /**
+     * Runs [block] on the authenticated session, logging in first if
+     * needed and re-logging in at most once if the session expired
+     * before any write was sent. Write operations must convert a
+     * [RouterException.SessionExpired] raised after their POST into a
+     * [WriteResult.SentButUnconfirmed] themselves, so this wrapper never
+     * resends a write that may already have reached the router.
+     */
+    internal suspend fun <T> withPanelSession(block: (PanelSession) -> T): T =
+        mutex.withLock {
+            withContext(Dispatchers.IO) {
+                if (!loggedIn) loginLocked()
+                try {
+                    block(PanelSession())
+                } catch (_: RouterException.SessionExpired) {
+                    loginLocked()
+                    block(PanelSession())
+                }
+            }
+        }
+
+    /**
+     * Like [withPanelSession] but never re-logs in after expiry. Used by
+     * the live-bandwidth poller (Batch 4): if the single panel session
+     * was taken over (browser login) or timed out, polling must stop and
+     * say so instead of silently kicking the other session every 2 s.
+     * The first call still logs in when there is no session yet.
+     */
+    internal suspend fun <T> withPanelSessionNoRelogin(
+        block: (PanelSession) -> T,
+    ): T = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (!loggedIn) loginLocked()
+            block(PanelSession())
+        }
+    }
+
+    /**
+     * Background new-device check: exactly one login attempt, one device
+     * fetch, no re-login retry, session closed afterwards. Returns null
+     * when this firmware exposes no readable device list.
+     */
+    suspend fun devicesOnce(): List<ConnectedDevice>? = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            try {
+                loginLocked()
+                discoveredPages = discoverPages()
+                (fetchDevices() as? PageResult.Ok)?.value
+            } finally {
+                close()
+            }
+        }
+    }
+
+    /** Result of sending one write POST; confirmation is read-back's job. */
+    internal data class PostOutcome(
+        val code: Int,
+        val sessionExpired: Boolean = false,
+        val tokenMissing: Boolean = false,
+        val ioError: Boolean = false,
+    )
+
+    /**
+     * Authenticated panel access for the Batch 2 write engine. All calls
+     * run on the client's single socket under its mutex.
+     */
+    /** Feature name -> page path that identified itself this session. */
+    internal val identifiedPages = mutableMapOf<String, String>()
+
+    internal inner class PanelSession {
+        val host: String get() = this@RouterClient.host
+        val discoveredPages: List<String> get() = this@RouterClient.discoveredPages
+        val identifiedPages: MutableMap<String, String>
+            get() = this@RouterClient.identifiedPages
+
+        fun ensureDiscovered() {
+            if (this@RouterClient.discoveredPages.isEmpty()) {
+                this@RouterClient.discoveredPages = discoverPages()
+            }
+        }
+
+        fun candidates(keyword: String, vararg static: String): List<String> =
+            this@RouterClient.candidates(keyword, *static)
+
+        /** Candidate paths matching any keyword, discovered first. */
+        fun candidatesFor(keywords: List<String>, static: List<String>): List<String> {
+            val discovered = this@RouterClient.discoveredPages.filter { path ->
+                keywords.any { path.contains(it, ignoreCase = true) }
+            }
+            return (discovered + static).distinct()
+        }
+
+        /** Fetches and parses one form page; null when missing/unreadable. */
+        fun fetchPage(path: String): PanelPage? {
+            val response = fetch(path)
+            if (response.code !in 200..299 || response.body.isBlank()) return null
+            return PanelWrite.parsePage(path, response.body)
+        }
+
+        /**
+         * Raw page fetch with its HTTP code (Batch 4 counter probe needs
+         * to distinguish "page not in this firmware" from "page loaded
+         * but carries no counters" for the honest unavailable message).
+         * Throws SessionExpired / Unreachable like [fetch].
+         */
+        fun fetchRaw(path: String): Pair<Int, String> {
+            val response = fetch(path)
+            return response.code to response.body
+        }
+
+        /**
+         * Sends one write. The token comes from the form page, falling
+         * back to the GetRandToken endpoints; with no token nothing is
+         * sent ([PostOutcome.tokenMissing]). The POST is never resent on
+         * a stale connection — an I/O error is reported and the caller
+         * decides from read-back evidence.
+         */
+        fun postWrite(
+            page: PanelPage,
+            kind: CgiKind,
+            xPath: String,
+            fields: List<Pair<String, String>> = emptyList(),
+            yPath: String? = null,
+            yFields: List<Pair<String, String>> = emptyList(),
+            actionPathOverride: String? = null,
+            includeRequestFile: Boolean = true,
+        ): PostOutcome {
+            val token = page.token ?: fetchWriteToken()
+                ?: return PostOutcome(code = -1, tokenMissing = true)
+            val request = PanelWrite.buildWriteRequest(
+                pagePath = page.path,
+                kind = kind,
+                xPath = xPath,
+                fields = fields,
+                token = token,
+                yPath = yPath,
+                yFields = yFields,
+                actionPathOverride = actionPathOverride,
+                includeRequestFile = includeRequestFile,
+            )
+            val response = try {
+                http.request(
+                    method = "POST",
+                    path = request.path,
+                    headers = panelHeaders(page.path) +
+                        ("Content-Type" to "application/x-www-form-urlencoded"),
+                    body = request.body.toByteArray(Charsets.UTF_8),
+                    retryOnStaleConnection = false,
+                )
+            } catch (_: IOException) {
+                http.close()
+                return PostOutcome(code = -1, ioError = true)
+            }
+            if (looksLikeLoginPage(response.body)) {
+                loggedIn = false
+                return PostOutcome(code = response.code, sessionExpired = true)
+            }
+            return PostOutcome(code = response.code)
+        }
+
+        private fun fetchWriteToken(): String? {
+            for (path in PanelWrite.tokenEndpointCandidates) {
+                val response = runCatching { fetch(path) }.getOrNull() ?: continue
+                if (response.code !in 200..299) continue
+                PanelWrite.parseBareToken(response.body)?.let { return it }
+            }
+            return null
+        }
+    }
+
+    private fun snapshotLocked(): RouterSnapshot {
+        discoveredPages = discoverPages()
+        return RouterSnapshot(
+            deviceInfo = fetchDeviceInfo(),
+            wan = fetchWan(),
+            optical = fetchOptical(),
+            devices = fetchDevices(),
+            fetchedAtMillis = System.currentTimeMillis(),
+            discoveredPages = discoveredPages,
+        )
+    }
+
+    /**
+     * Discovery-driven paths: exact `.asp` locations vary by firmware and
+     * are mostly undocumented for the plain HG8245, so harvest the panel's
+     * own menu links after login and merge them into candidate lists.
+     */
+    private var discoveredPages: List<String> = emptyList()
+
+    private fun discoverPages(): List<String> {
+        val found = LinkedHashSet<String>()
+        fun harvest(body: String, basePath: String) {
+            Regex("""(?:href|src)\s*=\s*["']([^"']+\.asp[^"']*)["']""", RegexOption.IGNORE_CASE)
+                .findAll(body)
+                .forEach { match ->
+                    val raw = match.groupValues[1].substringBefore('?').trim()
+                    val normalized = when {
+                        raw.startsWith("http://") || raw.startsWith("https://") ->
+                            "/" + raw.substringAfter("://").substringAfter('/', "")
+                        raw.startsWith("/") -> raw
+                        raw.startsWith("../") -> {
+                            // Resolve ../ against the linking page's directory.
+                            var dir = basePath.substringBeforeLast('/', "")
+                            var rest = raw
+                            while (rest.startsWith("../")) {
+                                dir = dir.substringBeforeLast('/', "")
+                                rest = rest.removePrefix("../")
+                            }
+                            "$dir/$rest"
+                        }
+                        raw.startsWith("html/") -> "/$raw"
+                        else -> {
+                            val dir = basePath.substringBeforeLast('/', "")
+                            if (dir.isEmpty()) "/$raw" else "$dir/$raw"
+                        }
+                    }
+                    if (normalized.length > 5) found.add(normalized)
+                }
+        }
+        for (seed in listOf("/index.asp", "/html/index.asp")) {
+            val response = runCatching { fetch(seed) }.getOrNull() ?: continue
+            if (response.code !in 200..299) continue
+            harvest(response.body, seed)
+            if (found.isNotEmpty()) break
+        }
+        // Second level (Batch 2): config pages hide behind menu/frame
+        // pages, so follow a bounded set of those and harvest their links.
+        val menuPages = found.filter { path ->
+            listOf("menu", "frame", "nav", "top", "left", "index")
+                .any { path.contains(it, ignoreCase = true) }
+        }.take(10)
+        for (menuPath in menuPages) {
+            val response = runCatching { fetch(menuPath) }.getOrNull() ?: continue
+            if (response.code in 200..299) harvest(response.body, menuPath)
+        }
+        return found.toList()
+    }
+
+    /** Discovered pages whose path mentions [keyword], then static guesses. */
+    private fun candidates(keyword: String, vararg static: String): List<String> {
+        val discovered = discoveredPages.filter {
+            it.contains(keyword, ignoreCase = true)
+        }
+        return (discovered + static.toList()).distinct()
+    }
+
+    // ---- per-feature fetches + mapping -----------------------------------
+    // Candidate paths: devices page is HIGH confidence (multiple sources);
+    // the rest are firmware-family candidates pending on-device capture.
+    // See PROTOCOL.md.
+
+    private fun fetchDevices(): PageResult<List<ConnectedDevice>> {
+        // This priming request makes some firmware refresh device state.
+        runCatching { fetch("/html/bbsp/common/lanuserinfo.asp") }
+            .onFailure { if (it is RouterException.SessionExpired) throw it }
+        return fetchFirst(
+            feature = "connected devices",
+            candidates = candidates(
+                "userdev",
+                "/html/bbsp/common/GetLanUserDevInfo.asp",
+                "/html/bbsp/userdevinfo/userdevinfo.asp",
+                "/html/bbsp/common/userdevinfo.asp",
+            ),
+        ) { body -> parseUserDevices(body) }
+    }
+
+    private fun parseUserDevices(body: String): List<ConnectedDevice>? {
+        val objects = Parsers.jsObjects(body, "USERDevice")
+            .ifEmpty { Parsers.jsObjects(body, "UserDev") }
+        if (objects.isEmpty()) return null
+        return objects.map { obj ->
+            val a = obj.args
+            // Documented order (MEDIUM-HIGH): Domain, IpAddr, MacAddr, Port,
+            // IpType, DevType, DevStatus, PortType, Time, HostName,
+            // IPv4Enabled, IPv6Enabled, DeviceType.
+            fun arg(i: Int): String? = a.getOrNull(i)?.takeIf { it.isNotBlank() && it != "--" }
+            val port = arg(3)
+            val portType = arg(7)
+            ConnectedDevice(
+                hostName = arg(9),
+                ipAddress = arg(1)?.let { Parsers.findIpv4(it) } ?: arg(1),
+                macAddress = arg(2)?.let { Parsers.findMac(it) } ?: arg(2),
+                linkType = when {
+                    port?.contains("SSID", true) == true ||
+                        portType?.contains("WLAN", true) == true ||
+                        portType?.contains("WIFI", true) == true -> LinkType.WIFI
+                    port?.contains("LAN", true) == true ||
+                        port?.contains("ETH", true) == true ||
+                        portType?.contains("ETH", true) == true -> LinkType.LAN
+                    else -> LinkType.UNKNOWN
+                },
+                online = arg(6)?.let {
+                    when {
+                        it.contains("online", true) && !it.contains("offline", true) -> true
+                        it.contains("offline", true) -> false
+                        it == "1" -> true
+                        it == "0" -> false
+                        else -> null
+                    }
+                },
+                connectedSeconds = Parsers.parseDurationSeconds(arg(8)),
+                ssid = port?.takeIf { it.contains("SSID", true) },
+            )
+        }
+    }
+
+    private fun fetchDeviceInfo(): PageResult<DeviceInfo> = fetchFirst(
+        feature = "device information",
+        candidates = candidates(
+            "deviceinfo",
+            "/html/ssmp/deviceinfo/deviceinfo.asp",
+            "/html/status/deviceinfo.asp",
+            "/html/bbsp/common/deviceinfo.asp",
+            "/deviceinfo.asp",
+        ),
+    ) { body -> parseDeviceInfo(body) }
+
+    private fun parseDeviceInfo(body: String): DeviceInfo? {
+        val labels = Parsers.labelValues(body)
+        val ontSn = Regex("""OntSN\s*=\s*['"]([^'"]+)['"]""").find(body)?.groupValues?.get(1)
+        val info = DeviceInfo(
+            productName = labels.find("product name", "device type", "model"),
+            description = labels.find("description"),
+            serialNumber = labels.find("serial number", "sn") ?: ontSn,
+            macAddress = labels.find("mac")?.let { Parsers.findMac(it) },
+            hardwareVersion = labels.find("hardware version"),
+            softwareVersion = labels.find("software version", "firmware"),
+            cpuUsagePercent = Parsers.parseInt(labels.find("cpu usage", "cpu")),
+            memoryUsagePercent = Parsers.parseInt(labels.find("memory usage", "memory")),
+            ontRegistrationStatus = labels.find("registration status", "ont status"),
+        )
+        val anyValue = listOf(
+            info.productName, info.serialNumber, info.macAddress,
+            info.hardwareVersion, info.softwareVersion,
+        ).any { it != null }
+        return if (anyValue) info else null
+    }
+
+    private fun fetchWan(): PageResult<List<WanConnection>> = fetchFirst(
+        feature = "WAN information",
+        candidates = candidates(
+            "waninfo",
+            "/html/bbsp/waninfo/waninfo.asp",
+            "/html/status/waninfo.asp",
+            "/html/bbsp/common/waninfo.asp",
+            "/html/bbsp/wan/waninfo.asp",
+        ),
+    ) { body -> parseWan(body) }
+
+    private fun parseWan(body: String): List<WanConnection>? {
+        val objects = Parsers.jsObjects(body).filter {
+            it.constructor.contains("Wan", ignoreCase = true)
+        }
+        if (objects.isNotEmpty()) {
+            val connections = objects.mapNotNull { obj -> wanFromArgs(obj.args) }
+            if (connections.isNotEmpty()) return connections
+        }
+        // Fallback: single-connection label table (old red-menu panel).
+        val labels = Parsers.labelValues(body)
+        val ip = labels.find("ip address", "ip")?.let { Parsers.findIpv4(it) }
+        val status = labels.find("status", "connection status")
+        if (ip == null && status == null) return null
+        return listOf(
+            WanConnection(
+                name = labels.find("wan name", "connection name", "name"),
+                serviceType = labels.find("service type", "service"),
+                status = status,
+                ipAddress = ip,
+                subnetMask = labels.find("subnet mask", "mask")?.let { Parsers.findIpv4(it) },
+                gateway = labels.find("gateway")?.let { Parsers.findIpv4(it) },
+                dnsServers = labels.find("dns")
+                    ?.let { Regex("""(\d{1,3}\.){3}\d{1,3}""").findAll(it).map { m -> m.value }.toList() }
+                    ?: emptyList(),
+                vlanId = labels.find("vlan"),
+                ipMode = labels.find("ip acquisition", "address mode", "mode"),
+            ),
+        )
+    }
+
+    /** Heuristic WAN mapping: field order varies by firmware, so match by shape. */
+    private fun wanFromArgs(args: List<String>): WanConnection? {
+        val clean = args.map { it.trim() }.filter { it.isNotEmpty() && it != "--" }
+        if (clean.isEmpty()) return null
+        val name = clean.firstOrNull {
+            it.contains("INTERNET", true) || it.contains("_R_VID_", true) ||
+                it.contains("TR069", true) || it.contains("IPTV", true) ||
+                it.contains("VOICE", true)
+        }
+        val status = clean.firstOrNull {
+            it.equals("Connected", true) || it.equals("Disconnected", true) ||
+                it.equals("Connecting", true)
+        }
+        val ips = clean.mapNotNull { Parsers.findIpv4(it) }.distinct()
+        if (name == null && status == null && ips.isEmpty()) return null
+        val service = clean.firstOrNull {
+            it in setOf("INTERNET", "TR069", "IPTV", "VOICE", "MANAGEMENT")
+        } ?: name?.let {
+            when {
+                it.contains("INTERNET", true) -> "INTERNET"
+                it.contains("TR069", true) -> "TR069"
+                it.contains("IPTV", true) -> "IPTV"
+                it.contains("VOICE", true) -> "VOICE"
+                else -> null
+            }
+        }
+        return WanConnection(
+            name = name,
+            serviceType = service,
+            status = status,
+            ipAddress = ips.getOrNull(0),
+            subnetMask = ips.firstOrNull { it.startsWith("255.") },
+            gateway = ips.getOrNull(1)?.takeUnless { it.startsWith("255.") },
+            dnsServers = ips.drop(2).filterNot { it.startsWith("255.") },
+            vlanId = clean.firstOrNull { it.matches(Regex("""\d{1,4}/\d""")) },
+        )
+    }
+
+    private fun fetchOptical(): PageResult<OpticalInfo> = fetchFirst(
+        feature = "optical information",
+        candidates = candidates(
+            "optic",
+            "/html/ssmp/opticinfo/opticinfo.asp",
+            "/html/status/opticinfo.asp",
+            "/html/bbsp/common/opticinfo.asp",
+            "/html/ssmp/opticalinfo/opticalinfo.asp",
+        ),
+    ) { body -> parseOptical(body) }
+
+    private fun parseOptical(body: String): OpticalInfo? {
+        val labels = Parsers.labelValues(body)
+        val info = OpticalInfo(
+            txPowerDbm = Parsers.parseDouble(
+                labels.find("tx optical power", "transmit optical", "tx power"),
+            ),
+            rxPowerDbm = Parsers.parseDouble(
+                labels.find("rx optical power", "receive optical", "rx power"),
+            ),
+            voltageMv = Parsers.parseInt(labels.find("working voltage", "voltage")),
+            biasCurrentMa = Parsers.parseInt(labels.find("bias current", "bias")),
+            temperatureC = Parsers.parseInt(labels.find("working temperature", "temperature")),
+            sendingStatus = labels.find("sending status", "optical signal"),
+        )
+        return if (info.rxPowerDbm != null || info.txPowerDbm != null) info else null
+    }
+}

@@ -1,0 +1,139 @@
+package app.fiberdeck.router
+
+/**
+ * Typed view of what the HG8245 panel exposes. Every field is nullable:
+ * firmware variants differ, and a missing value must surface in the UI as
+ * honestly unavailable — never as a made-up number.
+ */
+
+data class DeviceInfo(
+    val productName: String? = null,
+    val description: String? = null,
+    val serialNumber: String? = null,
+    val macAddress: String? = null,
+    val hardwareVersion: String? = null,
+    val softwareVersion: String? = null,
+    val cpuUsagePercent: Int? = null,
+    val memoryUsagePercent: Int? = null,
+    val uptimeSeconds: Long? = null,
+    val ontRegistrationStatus: String? = null,
+)
+
+data class WanConnection(
+    val name: String? = null,
+    val serviceType: String? = null,
+    val status: String? = null,
+    val ipAddress: String? = null,
+    val subnetMask: String? = null,
+    val gateway: String? = null,
+    val dnsServers: List<String> = emptyList(),
+    val vlanId: String? = null,
+    val ipMode: String? = null,
+    val uptimeSeconds: Long? = null,
+    val bytesSent: Long? = null,
+    val bytesReceived: Long? = null,
+) {
+    val isConnected: Boolean
+        get() = status?.contains("connect", ignoreCase = true) == true &&
+            !status.contains("disconnect", ignoreCase = true)
+
+    val isInternet: Boolean
+        get() = serviceType?.contains("INTERNET", ignoreCase = true) == true ||
+            name?.contains("INTERNET", ignoreCase = true) == true
+}
+
+data class OpticalInfo(
+    val txPowerDbm: Double? = null,
+    val rxPowerDbm: Double? = null,
+    val voltageMv: Int? = null,
+    val biasCurrentMa: Int? = null,
+    val temperatureC: Int? = null,
+    val sendingStatus: String? = null,
+) {
+    /** Reference range printed by the panel itself: -27 to -8 dBm (Class B+). */
+    val rxHealth: RxHealth
+        get() = when {
+            rxPowerDbm == null -> RxHealth.UNKNOWN
+            rxPowerDbm < -27.0 -> RxHealth.WEAK
+            rxPowerDbm < -25.0 -> RxHealth.BORDERLINE
+            rxPowerDbm <= -8.0 -> RxHealth.GOOD
+            else -> RxHealth.STRONG
+        }
+
+    enum class RxHealth { UNKNOWN, WEAK, BORDERLINE, GOOD, STRONG }
+}
+
+enum class LinkType { WIFI, LAN, UNKNOWN }
+
+data class ConnectedDevice(
+    val hostName: String? = null,
+    val ipAddress: String? = null,
+    val macAddress: String? = null,
+    val linkType: LinkType = LinkType.UNKNOWN,
+    val online: Boolean? = null,
+    val connectedSeconds: Long? = null,
+    val leaseSeconds: Long? = null,
+    val ssid: String? = null,
+    val signalDbm: Int? = null,
+    val bytesSent: Long? = null,
+    val bytesReceived: Long? = null,
+) {
+    val displayName: String
+        get() = hostName?.takeIf { it.isNotBlank() && it != "--" }
+            ?: ipAddress
+            ?: macAddress
+            ?: "Unknown device"
+}
+
+/** Result of probing one panel page: feature detection, never a crash. */
+sealed interface PageResult<out T> {
+    data class Ok<T>(val value: T) : PageResult<T>
+    /** Page missing / not in this firmware or account level. */
+    data class Unavailable(val reason: String) : PageResult<Nothing>
+    /** Page loaded but nothing recognizable could be parsed from it. */
+    data class Unparsed(val reason: String) : PageResult<Nothing>
+}
+
+data class RouterSnapshot(
+    val deviceInfo: PageResult<DeviceInfo>,
+    val wan: PageResult<List<WanConnection>>,
+    val optical: PageResult<OpticalInfo>,
+    val devices: PageResult<List<ConnectedDevice>>,
+    val fetchedAtMillis: Long,
+    /** `.asp` page paths harvested from the panel menu after login. */
+    val discoveredPages: List<String> = emptyList(),
+) {
+    val internetWan: WanConnection?
+        get() = (wan as? PageResult.Ok)?.value?.let { list ->
+            list.firstOrNull { it.isInternet && it.isConnected }
+                ?: list.firstOrNull { it.isInternet }
+                ?: list.firstOrNull { it.isConnected }
+        }
+
+    val onlineDeviceCount: Int?
+        get() = (devices as? PageResult.Ok)?.value?.count { it.online != false }
+}
+
+/** Typed failures so the UI can say exactly what went wrong. */
+sealed class RouterException(message: String) : Exception(message) {
+    /** Gateway did not answer at all (wrong IP / router off / not home Wi-Fi). */
+    class Unreachable(val host: String, cause: Throwable? = null) :
+        RouterException("Router at $host did not answer") { init { initCause(cause) } }
+
+    /** Panel answered but rejected the username/password. */
+    class BadCredentials : RouterException("Username or password rejected by the router")
+
+    /** Panel locked logins after repeated failures; carries wait seconds if known. */
+    class LockedOut(val waitSeconds: Long?) :
+        RouterException("Router login is temporarily locked")
+
+    /** Session expired mid-use; caller should log in again once. */
+    class SessionExpired : RouterException("Router session expired")
+
+    /** Something answered, but it does not look like an HG-series panel. */
+    class NotARouterPanel(val host: String) :
+        RouterException("$host does not look like a Huawei HG panel")
+
+    class HttpError(val code: Int, val path: String) :
+        RouterException("Router returned HTTP $code for $path")
+}

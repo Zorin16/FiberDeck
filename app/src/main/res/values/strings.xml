@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">FiberDeck</string>
+    <string name="widget_description">Internet status, devices online and fiber signal from the last time FiberDeck checked the router. Tap to open FiberDeck.</string>
+    <string name="tile_label">FiberDeck</string>
+    <string name="tile_reboot_label">Reboot router</string>
+</resources>

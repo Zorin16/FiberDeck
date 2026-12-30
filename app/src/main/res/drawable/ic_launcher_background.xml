@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FiberDeck launcher background: deep-sea gradient with faint fiber
+     strands arcing out of the bottom-right corner and tiny light endpoints.
+     Hand-drawn vector; safe zone is the centre 66dp of the 108dp canvas. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="0"
+                android:startY="0"
+                android:endX="108"
+                android:endY="108"
+                android:type="linear">
+                <item android:offset="0" android:color="#043B4C" />
+                <item android:offset="0.55" android:color="#075E7E" />
+                <item android:offset="1" android:color="#0B7FA8" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Fiber strands sweeping from the deck toward the corner. -->
+    <path
+        android:pathData="M54,72 C74,84 92,92 112,96"
+        android:strokeWidth="2.4"
+        android:strokeColor="#2FB3D8"
+        android:strokeAlpha="0.55"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M54,72 C70,90 84,102 104,112"
+        android:strokeWidth="2.4"
+        android:strokeColor="#2FB3D8"
+        android:strokeAlpha="0.35"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M54,72 C36,86 20,94 -4,98"
+        android:strokeWidth="2.4"
+        android:strokeColor="#2FB3D8"
+        android:strokeAlpha="0.4"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <!-- Light endpoints where strands leave the frame. -->
+    <path
+        android:fillColor="#7FE3FF"
+        android:fillAlpha="0.8"
+        android:pathData="M96,90 m-2.2,0 a2.2,2.2 0 1,0 4.4,0 a2.2,2.2 0 1,0 -4.4,0" />
+    <path
+        android:fillColor="#7FE3FF"
+        android:fillAlpha="0.55"
+        android:pathData="M14,92 m-1.8,0 a1.8,1.8 0 1,0 3.6,0 a1.8,1.8 0 1,0 -3.6,0" />
+    <path
+        android:fillColor="#7FE3FF"
+        android:fillAlpha="0.45"
+        android:pathData="M88,18 m-1.6,0 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0" />
+</vector>

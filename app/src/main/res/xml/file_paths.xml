@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Wi-Fi QR share image (app cache only, one rolling file). -->
+    <cache-path name="qr" path="qr/" />
+    <!-- OTA update APK handed to the system installer (Batch 4). -->
+    <cache-path name="updates" path="updates/" />
+</paths>
