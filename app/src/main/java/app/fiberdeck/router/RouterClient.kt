@@ -77,6 +77,7 @@ class RouterClient(
     /** Attaches copyable diagnostics to a login failure, then throws it. */
     private fun fail(e: RouterException, diag: LoginDiagnostics): Nothing {
         e.diagnostics = diag.render()
+        lastLoginDiagnostics = e.diagnostics
         throw e
     }
 
@@ -130,6 +131,38 @@ class RouterClient(
             fieldNames = scheme.submitFieldNames,
         )
         diag.note("GetRandCnt definition: ${scheme.getRandCntShape}")
+        diag.note(
+            "form inputs: " +
+                scheme.formInputNames.joinToString(", ").ifEmpty { "none" },
+        )
+        diag.note(
+            "recipe fields: " + scheme.recipeFields.joinToString(", ") {
+                "${it.name}:${it.kind}"
+            }.ifEmpty { "none" } +
+                "; confident: ${scheme.recipeConfident}",
+        )
+        diag.note("password expression: ${scheme.passwordExprShape}")
+        diag.note("stModifyUserInfo: ${scheme.stModifyShape}")
+        diag.note(
+            "submit calls: " +
+                scheme.submitCalls.joinToString(", ").ifEmpty { "none" },
+        )
+        diag.note(
+            "cookie names set by JS: " +
+                scheme.cookieNames.joinToString(", ").ifEmpty { "none" },
+        )
+        scheme.ambiguityReason?.let { diag.note(it) }
+        if (scheme.mode == LoginMode.EMBEDDED_TOKEN_FORM &&
+            !scheme.recipeConfident
+        ) {
+            // v1.0.7 evidence: token sent with a guessed recipe was
+            // still rejected and burned an attempt. If the page JS
+            // recipe cannot be reconstructed with confidence, send
+            // NOTHING — diagnostics above name exactly what is
+            // missing (inputs, stModify args, calls, cookies).
+            diag.note("no credential attempt sent (recipe ambiguous)")
+            fail(RouterException.SchemeNotUnderstood(), diag)
+        }
         if (scheme.getRandCntPresent && scheme.embeddedNonce == null &&
             scheme.mode == LoginMode.NO_TOKEN_FORM
         ) {
@@ -242,6 +275,7 @@ class RouterClient(
         )
         if (isLoginSuccess(response)) {
             loggedIn = true
+            lastLoginDiagnostics = diag.render()
             return
         }
         // v1.0.5 evidence: submit answered 455 bytes titled
@@ -288,36 +322,88 @@ class RouterClient(
      * /index.asp. True only when an authenticated shape answers;
      * a login form again means the attempt was rejected.
      */
+    /** Meta-refresh delay (seconds) + target from a Waiting page. */
+    private fun waitingRefresh(body: String): Pair<Long, String?> {
+        val meta = Regex(
+            """<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["']\s*(\d+)\s*(?:;\s*url\s*=\s*([^"';]+))?""",
+            RegexOption.IGNORE_CASE,
+        ).find(body)
+        if (meta != null) {
+            return (meta.groupValues[1].toLongOrNull() ?: 0L) to
+                meta.groupValues.getOrNull(2)?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { LoginSchemeDetector.resolvePath(it, "/") }
+        }
+        val jsDelay = Regex(
+            """setTimeout\s*\([^,]+,\s*(\d+)\s*\)""",
+        ).find(body)?.groupValues?.get(1)?.toLongOrNull()
+        return ((jsDelay ?: 0L) / 1_000) to null
+    }
+
     private fun followWaiting(
         first: HttpResponse,
         diag: LoginDiagnostics,
     ): Boolean {
         var current = first
-        repeat(3) { hop ->
+        val landingCandidates = listOf(
+            "/index.asp", "/html/index.asp", "/", "/frame.asp",
+            "/html/frame.asp", "/html/main.asp", "/main.asp",
+        )
+        repeat(4) { hop ->
+            val (delaySeconds, refreshTarget) = waitingRefresh(current.body)
             val targets = mutableListOf<String>()
             current.header("Location")?.let { location ->
                 if (!location.contains("://")) {
                     targets += LoginSchemeDetector.resolvePath(location, "/")
                 }
             }
+            refreshTarget?.let { targets += it }
             targets += LoginSchemeDetector.embeddedLinks(current.body, "/")
-            val target = targets.firstOrNull() ?: "/index.asp"
-            if (loginPacingMs > 0) Thread.sleep(1_500)
-            val next = try {
-                http.request(
-                    "GET", target,
-                    headers = panelHeaders("/login.cgi"),
-                    retryOnStaleConnection = false,
-                    readTimeoutMs = 8_000,
-                )
-            } catch (e: IOException) {
-                diag.note(
-                    "waiting follow ${hop + 1}: GET " +
-                        "${LoginDiagnostics.cleanPath(target)} -> " +
-                        failureKind(e),
-                )
-                return false
+            if (targets.isEmpty()) targets += landingCandidates
+            diag.note(
+                "waiting refresh: delay ${delaySeconds}s, target " +
+                    (targets.firstOrNull()
+                        ?.let { LoginDiagnostics.cleanPath(it) } ?: "none"),
+            )
+            val waitMs = maxOf(
+                if (loginPacingMs > 0) 1_500L else 0L,
+                minOf(delaySeconds, 10L) * 1_000L,
+            )
+            if (waitMs > 0) Thread.sleep(waitMs)
+            // Empty reply (v1.0.7: GET /index.asp -> empty reply) is
+            // the old server still processing: wait, retry the GET
+            // once, then try the next landing candidate. All GETs,
+            // never a second credential attempt.
+            var fetched: HttpResponse? = null
+            var target = targets.first()
+            for (candidate in targets.distinct()) {
+                target = candidate
+                var attempt = 0
+                while (attempt < 2 && fetched == null) {
+                    attempt++
+                    try {
+                        fetched = http.request(
+                            "GET", candidate,
+                            headers = panelHeaders("/login.cgi"),
+                            retryOnStaleConnection = false,
+                            readTimeoutMs = 8_000,
+                        )
+                    } catch (e: IOException) {
+                        diag.note(
+                            "waiting follow ${hop + 1}: GET " +
+                                "${LoginDiagnostics.cleanPath(candidate)}" +
+                                " -> ${failureKind(e)}" +
+                                if (attempt == 1) " (retrying)" else "",
+                        )
+                        http.close()
+                        if (attempt == 1 && loginPacingMs > 0) {
+                            Thread.sleep(2_000)
+                        }
+                    }
+                }
+                if (fetched != null) break
             }
+            val next = fetched ?: return false
             diag.note(
                 "waiting follow ${hop + 1}: GET " +
                     "${LoginDiagnostics.cleanPath(target)} -> HTTP " +
@@ -655,6 +741,7 @@ class RouterClient(
         var sawPage = false
         for (path in candidates) {
             val response = fetch(path)
+            recordProbe(feature, path, response.body, response.code)
             if (response.code == 404 || response.body.isBlank()) continue
             if (response.code !in 200..299) continue
             sawPage = true
@@ -755,6 +842,49 @@ class RouterClient(
     /** Feature name -> page path that identified itself this session. */
     internal val identifiedPages = mutableMapOf<String, String>()
 
+    /**
+     * Redacted per-feature page probe shapes (path, HTTP code, size,
+     * title, constructor names) for the one-tap full diagnostics
+     * report. Never page values, credentials, cookies or hashes.
+     */
+    internal val probeLog = mutableListOf<String>()
+    internal var lastLoginDiagnostics: String? = null
+
+    internal fun recordProbe(feature: String, path: String, body: String?, code: Int?) {
+        val shape = if (body == null) {
+            "no answer"
+        } else {
+            "HTTP ${code ?: "?"}, ${body.toByteArray(Charsets.UTF_8).size} bytes, " +
+                LoginDiagnostics.responseShape(body, null) +
+                ", constructors: " + Parsers.jsObjects(body)
+                    .map { it.constructor }.distinct().take(8)
+                    .joinToString(", ").ifEmpty { "none" }
+        }
+        val line = "probe $feature ${LoginDiagnostics.cleanPath(path)} -> $shape"
+        if (line !in probeLog) probeLog += line
+        while (probeLog.size > 120) probeLog.removeAt(0)
+    }
+
+    /** One complete redacted report: login scheme + feature probes. */
+    fun fullDiagnostics(): String = buildString {
+        appendLine(lastLoginDiagnostics ?: "FiberDeck login diagnostics: none yet")
+        appendLine("--- feature page probes ---")
+        if (probeLog.isEmpty()) {
+            appendLine("none yet (connect first, then open each tab once)")
+        } else {
+            probeLog.forEach { appendLine(it) }
+        }
+        appendLine(
+            "discovered pages: " +
+                discoveredPages.joinToString(", ").ifEmpty { "none" },
+        )
+        append(
+            "identified pages: " + identifiedPages.entries
+                .joinToString(", ") { "${it.key}=${it.value}" }
+                .ifEmpty { "none" },
+        )
+    }
+
     internal inner class PanelSession {
         val host: String get() = this@RouterClient.host
         val discoveredPages: List<String> get() = this@RouterClient.discoveredPages
@@ -781,6 +911,7 @@ class RouterClient(
         /** Fetches and parses one form page; null when missing/unreadable. */
         fun fetchPage(path: String): PanelPage? {
             val response = fetch(path)
+            recordProbe("page", path, response.body, response.code)
             if (response.code !in 200..299 || response.body.isBlank()) return null
             return PanelWrite.parsePage(path, response.body)
         }
@@ -793,6 +924,7 @@ class RouterClient(
          */
         fun fetchRaw(path: String): Pair<Int, String> {
             val response = fetch(path)
+            recordProbe("raw", path, response.body, response.code)
             return response.code to response.body
         }
 
@@ -878,7 +1010,7 @@ class RouterClient(
     private fun discoverPages(): List<String> {
         val found = LinkedHashSet<String>()
         fun harvest(body: String, basePath: String) {
-            Regex("""(?:href|src)\s*=\s*["']([^"']+\.asp[^"']*)["']""", RegexOption.IGNORE_CASE)
+            Regex("""["']([^"'\s]+\.asp[^"']*)["']""", RegexOption.IGNORE_CASE)
                 .findAll(body)
                 .forEach { match ->
                     val raw = match.groupValues[1].substringBefore('?').trim()
@@ -905,7 +1037,7 @@ class RouterClient(
                     if (normalized.length > 5) found.add(normalized)
                 }
         }
-        for (seed in listOf("/index.asp", "/html/index.asp")) {
+        for (seed in listOf("/index.asp", "/html/index.asp", "/frame.asp", "/html/frame.asp", "/menu.asp", "/html/menu.asp", "/")) {
             val response = runCatching { fetch(seed) }.getOrNull() ?: continue
             if (response.code !in 200..299) continue
             harvest(response.body, seed)
@@ -948,6 +1080,10 @@ class RouterClient(
                 "/html/bbsp/common/GetLanUserDevInfo.asp",
                 "/html/bbsp/userdevinfo/userdevinfo.asp",
                 "/html/bbsp/common/userdevinfo.asp",
+                "/html/status/userdevinfo.asp",
+                "/html/userdevinfo.asp",
+                "/html/bbsp/common/lanuserinfo.asp",
+                "/html/status/lanuserinfo.asp",
             ),
         ) { body -> parseUserDevices(body) }
     }
@@ -955,6 +1091,14 @@ class RouterClient(
     private fun parseUserDevices(body: String): List<ConnectedDevice>? {
         val objects = Parsers.jsObjects(body, "USERDevice")
             .ifEmpty { Parsers.jsObjects(body, "UserDev") }
+            // Old-panel fallback: any constructor row carrying both a
+            // MAC and an IPv4 is a device row, whatever its name.
+            .ifEmpty {
+                Parsers.jsObjects(body).filter { obj ->
+                    obj.args.any { Parsers.findMac(it) != null } &&
+                        obj.args.any { Parsers.findIpv4(it) != null }
+                }
+            }
         if (objects.isEmpty()) return null
         return objects.map { obj ->
             val a = obj.args
@@ -1000,6 +1144,10 @@ class RouterClient(
             "/html/status/deviceinfo.asp",
             "/html/bbsp/common/deviceinfo.asp",
             "/deviceinfo.asp",
+            "/html/deviceinfo.asp",
+            "/html/status/devinfo.asp",
+            "/html/information/deviceinfo.asp",
+            "/html/ssmp/deviceinfo.asp",
         ),
     ) { body -> parseDeviceInfo(body) }
 
@@ -1021,7 +1169,27 @@ class RouterClient(
             info.productName, info.serialNumber, info.macAddress,
             info.hardwareVersion, info.softwareVersion,
         ).any { it != null }
-        return if (anyValue) info else null
+        if (anyValue) return info
+        // Old-panel st-constructor fallback: shape-pick model/version.
+        val obj = Parsers.jsObjects(body).firstOrNull {
+            it.constructor.contains("device", true) ||
+                it.constructor.contains("ont", true)
+        } ?: return null
+        val model = obj.args.firstOrNull {
+            it.contains("HG", true) || it.contains("EchoLife", true)
+        }
+        val version = obj.args.firstOrNull {
+            it.contains("V1R", true) || it.contains("V2R", true) ||
+                it.contains("V3R", true)
+        }
+        val mac = obj.args.firstNotNullOfOrNull { Parsers.findMac(it) }
+        if (model == null && version == null && mac == null) return null
+        return DeviceInfo(
+            productName = model, description = null, serialNumber = ontSn,
+            macAddress = mac, hardwareVersion = null,
+            softwareVersion = version, cpuUsagePercent = null,
+            memoryUsagePercent = null, ontRegistrationStatus = null,
+        )
     }
 
     private fun fetchWan(): PageResult<List<WanConnection>> = fetchFirst(
@@ -1032,6 +1200,9 @@ class RouterClient(
             "/html/status/waninfo.asp",
             "/html/bbsp/common/waninfo.asp",
             "/html/bbsp/wan/waninfo.asp",
+            "/html/waninfo.asp",
+            "/html/wan/waninfo.asp",
+            "/html/status/wan.asp",
         ),
     ) { body -> parseWan(body) }
 
@@ -1111,6 +1282,9 @@ class RouterClient(
             "/html/status/opticinfo.asp",
             "/html/bbsp/common/opticinfo.asp",
             "/html/ssmp/opticalinfo/opticalinfo.asp",
+            "/html/opticinfo.asp",
+            "/html/status/opticalinfo.asp",
+            "/html/ssmp/opticinfo.asp",
         ),
     ) { body -> parseOptical(body) }
 
@@ -1128,6 +1302,17 @@ class RouterClient(
             temperatureC = Parsers.parseInt(labels.find("working temperature", "temperature")),
             sendingStatus = labels.find("sending status", "optical signal"),
         )
-        return if (info.rxPowerDbm != null || info.txPowerDbm != null) info else null
+        if (info.rxPowerDbm != null || info.txPowerDbm != null) return info
+        // Fallback: bare dBm values in JS constructors/labels.
+        val dbm = Regex("""(-?\d+(?:\.\d+)?)\s*dBm""", RegexOption.IGNORE_CASE)
+            .findAll(body).mapNotNull { it.groupValues[1].toDoubleOrNull() }
+            .toList()
+        if (dbm.isEmpty()) return null
+        return OpticalInfo(
+            txPowerDbm = dbm.firstOrNull { it in -10.0..10.0 },
+            rxPowerDbm = dbm.firstOrNull { it in -40.0..-5.0 },
+            voltageMv = null, biasCurrentMa = null,
+            temperatureC = null, sendingStatus = null,
+        )
     }
 }

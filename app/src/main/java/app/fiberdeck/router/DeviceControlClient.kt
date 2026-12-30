@@ -35,6 +35,8 @@ private val MAC_FILTER_STATIC = listOf(
     "/html/wlan/wlanmacfilter.asp",
     "/html/security/macfilter.asp",
     "/html/bbsp/macfilter/macfilter.asp",
+    "/html/wlanmacfilter.asp",
+    "/html/security/wlanmac.asp",
 )
 
 private val IP_FILTER_KEYWORDS = listOf("ipoutgoing", "ipincoming", "ipfilter", "ip_filter")
@@ -42,6 +44,9 @@ private val IP_FILTER_STATIC = listOf(
     "/html/security/ipoutgoing.asp",
     "/html/security/ipincoming.asp", // verified page (PROTOCOL.md)
     "/html/security/ipfilter.asp",
+    "/html/ipfilter.asp",
+    "/html/security/ipoutgoingfilter.asp",
+    "/html/bbsp/ipfilter/ipfilter.asp",
 )
 
 private val DHCP_STATIC_KEYWORDS = listOf("dhcpstatic", "staticip", "dhcp_static", "staticaddress")
@@ -50,6 +55,9 @@ private val DHCP_STATIC_STATIC = listOf(
     "/html/lan/dhcpstatic.asp",
     "/html/bbsp/lan/dhcpstatic.asp",
     "/html/dhcp/dhcpstatic.asp",
+    "/html/dhcpstatic.asp",
+    "/html/bbsp/dhcpstatic.asp",
+    "/html/lan/dhcpstaticip.asp",
 )
 
 private val DHCP_SERVER_KEYWORDS = listOf("dhcpserver", "dhcp_server")
@@ -57,6 +65,10 @@ private val DHCP_SERVER_STATIC = listOf(
     "/html/bbsp/dhcpserver/dhcpserver.asp",
     "/html/lan/dhcpserver.asp",
     "/html/bbsp/lan/dhcpserver.asp",
+    "/html/dhcpserver.asp",
+    "/html/bbsp/dhcpserver.asp",
+    "/html/lan/lanhostconfig.asp",
+    "/html/bbsp/lan/lanhostconfig.asp",
 )
 
 private const val DHCP_STATIC_COLLECTION =

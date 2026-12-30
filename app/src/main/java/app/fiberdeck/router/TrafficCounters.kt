@@ -83,6 +83,11 @@ object TrafficCounters {
         "/html/bbsp/common/GetWlanInfoStats.asp",
         "/html/status/packetinfo.asp",
         "/html/bbsp/common/packetinfo.asp",
+        "/html/waninfo.asp",
+        "/html/status/ethinfo.asp",
+        "/html/ethinfo.asp",
+        "/html/status/wlaninfo.asp",
+        "/html/packetinfo.asp",
     )
 
     /** Keywords that mark a discovered link as worth probing for counters. */

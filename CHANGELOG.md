@@ -4,6 +4,36 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.0.8] — 2026-12-30
+
+One comprehensive release instead of chunk-by-chunk guessing.
+Login: v1.0.7 sent the 4-digit GetRandCnt token but with a recipe
+guessed from defaults (parsed fields were only "DivErrPage") and
+was still rejected. v1.0.8 reconstructs the submit recipe from
+the page JS itself — addParameter, stModifyUserInfo constructor
+mapping + balanced-paren call site, hidden-field assignments
+(getElementById/querySelector/jQuery .val()/form fields), and
+jQuery $.ajax/$.post object-literal data — and submits exactly
+those fields in that order. If username field, password
+transform expression, token placement or login action cannot be
+proven from the page, NO credential attempt is sent (attempt
+protection) and diagnostics name exactly what is missing: form
+inputs, recipe fields, password expression shape,
+stModifyUserInfo shape, SubmitForm calls, cookie names — never
+values. Waiting... follow now uses the page's real refresh
+target/delay, retries an empty-reply GET once, and tries landing
+candidates before deciding. Beyond login, every post-login
+feature was audited for this old-panel family in the same
+release: old-style candidate paths for dashboard/device info,
+WAN, optical, connected devices, Wi-Fi, guest/parental, DHCP,
+MAC/IP filter, reboot, modify-password and traffic counters;
+menu discovery harvests any quoted .asp path; defensive parser
+fallbacks for st-constructor pages. Settings > About adds
+one-tap Copy full diagnostics (login scheme + every feature
+page probe shape, redacted). Exactly one credential attempt,
+honest unavailable reasons, no fake values. Login unconfirmed
+until retest — browser login first, then one Connect.
+
 ## [1.0.7] — 2026-12-30
 
 v1.0.6 diagnostics breakthrough: attempt protection worked — no

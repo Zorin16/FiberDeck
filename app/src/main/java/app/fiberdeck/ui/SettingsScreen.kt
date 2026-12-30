@@ -53,7 +53,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.fiberdeck.BuildConfig
@@ -191,6 +193,34 @@ fun SettingsScreen(
                     InfoRow("Gateway", state.host)
                     InfoRow("Updates from", "github.com/${OtaConfig.GITHUB_REPO}")
                     InfoRow("Made by", "Zayn Stark")
+                    val clipboard = LocalClipboardManager.current
+                    var diagCopied by remember { mutableStateOf(false) }
+                    OutlinedButton(
+                        onClick = {
+                            state.fullDiagnostics?.let {
+                                clipboard.setText(AnnotatedString(it))
+                                diagCopied = true
+                            }
+                        },
+                        enabled = state.fullDiagnostics != null,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            if (diagCopied) {
+                                "Full diagnostics copied — paste them in chat"
+                            } else {
+                                "Copy full diagnostics (login + every feature)"
+                            },
+                        )
+                    }
+                    Text(
+                        "One redacted report: login scheme plus every " +
+                            "feature page probe shape. No passwords, " +
+                            "cookies or hashes. Open each tab once " +
+                            "first so every feature is included.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "FiberDeck talks to the router's own web panel " +

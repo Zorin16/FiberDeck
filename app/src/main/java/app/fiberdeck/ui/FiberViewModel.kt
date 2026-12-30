@@ -142,6 +142,7 @@ data class UiState(
     val snapshot: RouterSnapshot? = null,
     val error: String? = null,
     val loginDiagnostics: String? = null,
+    val fullDiagnostics: String? = null,
     val host: String = Gateway.DEFAULT_HOST,
     val username: String = "telecomadmin",
     val hasSavedProfile: Boolean = false,
@@ -286,6 +287,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(
                         connecting = false,
+                        fullDiagnostics = newClient.fullDiagnostics(),
                         screen = UiState.Screen.MAIN,
                         snapshot = snapshot,
                         host = profile.host,
@@ -335,6 +337,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 val newMacs = recordHistory(snapshot)
                 _state.update { state ->
                     state.copy(
+                        fullDiagnostics = current.fullDiagnostics(),
                         refreshing = false,
                         snapshot = snapshot,
                         error = null,

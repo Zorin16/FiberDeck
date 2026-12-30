@@ -590,3 +590,36 @@ logs in as telecomadmin but feature-detects anyway.
   report nonce kind/len + field names, never values. Attempt
   protection, Waiting... follow+verify and one-attempt rule
   unchanged. Login unconfirmed until v1.0.7 retest.
+- v1.0.7 retest diagnostics: token sent (EMBEDDED_TOKEN_FORM,
+  4-digit nonce, BASE64 guessed) but still rejected; parsed fields
+  only "DivErrPage" — the submit recipe had been guessed from
+  defaults, not reconstructed. Waiting follow GET /index.asp ->
+  empty reply. 5th credential attempt consumed.
+- v1.0.8 (comprehensive, no more chunk releases): login recipe
+  must be PROVEN from page JS before any credential attempt in
+  embedded-token mode — username field, password field with
+  determined transform expression, token placement, login.cgi
+  action — parsed from addParameter, stModifyUserInfo
+  (balanced-paren call site + constructor mapping), hidden-field
+  assignments (getElementById/querySelector/jQuery .val()/form
+  fields/bare with-block), and jQuery $.ajax/$.post object-literal
+  data. Ambiguous recipe = SchemeNotUnderstood, ZERO submits, and
+  diagnostics name form inputs, recipe fields+kinds, password
+  expression shape, stModifyUserInfo params/props/call-arg kinds,
+  SubmitForm call sequence and cookie names (never values).
+  Waiting... follow uses the page's actual meta-refresh
+  target/delay, retries an empty-reply GET once, then tries
+  landing candidates (/index.asp, /html/index.asp, /, frame/menu).
+  Post-login audit in the same release: old-panel flat candidate
+  paths added for device info, WAN, optical, devices, Wi-Fi
+  basic/advanced, parental, reboot, modify-password, MAC/IP
+  filter, DHCP static/server and traffic counters; discovery
+  harvests any quoted .asp string (menu JS arrays/onclick, not
+  just href/src) from more seeds; defensive parser fallbacks
+  (device rows by MAC+IP shape, device info/optical from
+  st-constructors and bare dBm values). One-tap full diagnostics
+  (Settings > About): login scheme + every feature page probe
+  shape (path/code/size/title/constructors), redacted. Features
+  the firmware lacks still degrade with honest reasons; no fake
+  values. Login unconfirmed until v1.0.8 retest — browser login
+  first, then exactly one Connect.

@@ -58,6 +58,17 @@ enum class PasswordTransform {
  */
 enum class LoginMode { TOKEN_FORM, COOKIE_RID, EMBEDDED_TOKEN_FORM, NO_TOKEN_FORM }
 
+/** Role of one parsed submit field in the page's own recipe. */
+enum class RecipeFieldKind { USERNAME, PASSWORD, LANGUAGE, NONCE, LITERAL, UNKNOWN }
+
+/** One submit field exactly as the login JS constructs it. */
+data class RecipeField(
+    val name: String,
+    val kind: RecipeFieldKind,
+    /** Literal value for LITERAL fields; never enters diagnostics. */
+    val literal: String? = null,
+)
+
 data class LoginScheme(
     val transform: PasswordTransform = PasswordTransform.BASE64,
     val userField: String = "UserName",
@@ -84,6 +95,27 @@ data class LoginScheme(
     val getRandCntShape: String = "absent",
     /** Submit field names parsed from the page JS (names only). */
     val submitFieldNames: List<String> = emptyList(),
+    /** Ordered submit recipe parsed from the page JS, when found. */
+    val recipeFields: List<RecipeField> = emptyList(),
+    /**
+     * True only when the recipe was reconstructed from the page JS
+     * itself (username + password expression + token placement +
+     * action), not guessed from defaults. Embedded-token mode with
+     * an unconfident recipe sends NO credential attempt.
+     */
+    val recipeConfident: Boolean = false,
+    /** Why the recipe is ambiguous, for diagnostics (no values). */
+    val ambiguityReason: String? = null,
+    /** HTML form input names/ids on the login page (names only). */
+    val formInputNames: List<String> = emptyList(),
+    /** Cookie names the login JS sets (names only). */
+    val cookieNames: List<String> = emptyList(),
+    /** Function calls inside SubmitForm, in order (names only). */
+    val submitCalls: List<String> = emptyList(),
+    /** Password expression shape, e.g. base64encode(hex_md5(pwd)+cnt). */
+    val passwordExprShape: String = "unknown",
+    /** stModifyUserInfo constructor params + call-site arg kinds. */
+    val stModifyShape: String = "absent",
 ) {
     fun encodePassword(password: String): String =
         encodePassword(password, embeddedNonce.orEmpty())
@@ -127,8 +159,31 @@ data class LoginScheme(
      * corrupts the padded base64 and rejects a correct password.
      */
     /** [token] null = this firmware has no token; omit the field. */
-    fun formBody(username: String, password: String, token: String?): String =
-        listOfNotNull(
+    fun formBody(username: String, password: String, token: String?): String {
+        // Parsed recipe wins: exact fields, exact order, exactly as
+        // the page JS builds the submit. UNKNOWN fields are dropped
+        // (their value cannot be reconstructed honestly).
+        val usable = recipeFields.filter { it.kind != RecipeFieldKind.UNKNOWN }
+        if (usable.any { it.kind == RecipeFieldKind.USERNAME } &&
+            usable.any { it.kind == RecipeFieldKind.PASSWORD }
+        ) {
+            return usable.mapNotNull { field ->
+                val value = when (field.kind) {
+                    RecipeFieldKind.USERNAME -> username
+                    RecipeFieldKind.PASSWORD -> encodePassword(
+                        password, embeddedNonce ?: token.orEmpty(),
+                    )
+                    RecipeFieldKind.LANGUAGE -> language
+                    RecipeFieldKind.NONCE -> token ?: embeddedNonce
+                    RecipeFieldKind.LITERAL -> field.literal
+                    RecipeFieldKind.UNKNOWN -> null
+                }
+                value?.let { field.name to it }
+            }.joinToString("&") { (k, v) ->
+                "${formEncode(k)}=${formEncode(v)}"
+            }
+        }
+        return listOfNotNull(
             userField to username,
             passwordField to encodePassword(
                 password, embeddedNonce ?: token.orEmpty(),
@@ -136,6 +191,7 @@ data class LoginScheme(
             languageField to language,
             token?.let { tokenField to it },
         ).joinToString("&") { (k, v) -> "${formEncode(k)}=${formEncode(v)}" }
+    }
 
     fun preLoginCookieValue(): String = "body:Language:$language:id=-1"
 
@@ -285,7 +341,8 @@ object LoginSchemeDetector {
             ?: "english"
         val nonce = embeddedNonce(text)
         val noncePath = nonceEndpoint(text)
-        val params = (addParameters(text) + submitAssignments(text))
+        val params = (addParameters(text) + submitAssignments(text) +
+            objectLiteralFields(text))
             .distinctBy { it.first.lowercase() }
         // Looser than v1.0.3 (which required nonce + RndSecurityFormat
         // + rid= all present and missed this firmware): a nonce source
@@ -329,6 +386,35 @@ object LoginSchemeDetector {
             else -> LoginMode.NO_TOKEN_FORM
         }
         val action = loginAction(text)
+        // ---- recipe reconstruction (v1.0.8) ----
+        // v1.0.7 evidence: token sent, still rejected, and parsed
+        // fields were only "DivErrPage" — the submit recipe had been
+        // guessed from defaults, not reconstructed. Now the recipe
+        // must be proven from the page JS: username field, password
+        // field with a determined transform expression, token
+        // placement, and a login.cgi action. Anything less in
+        // embedded-token mode = ambiguous = no credential attempt.
+        val recipe = buildRecipe(text, params, nonce)
+        val actionParsed = action.first.contains("login.cgi", true) &&
+            (Regex("""setAction|action\s*=|\$\.ajax|\$\.post|url\s*:""")
+                .containsMatchIn(text))
+        val missing = mutableListOf<String>()
+        if (recipe.none { it.kind == RecipeFieldKind.USERNAME }) {
+            missing += "username field"
+        }
+        if (recipe.none { it.kind == RecipeFieldKind.PASSWORD }) {
+            missing += "password field/transform"
+        }
+        val tokenPlaced = recipe.any { it.kind == RecipeFieldKind.NONCE } ||
+            transform in setOf(
+                PasswordTransform.BASE64_MD5_NONCE,
+                PasswordTransform.BASE64_NONCE_MD5,
+                PasswordTransform.BASE64_PASSWORD_NONCE,
+                PasswordTransform.BASE64_NONCE_PASSWORD,
+            )
+        if (!tokenPlaced) missing += "token placement"
+        if (!actionParsed) missing += "login action"
+        val confident = missing.isEmpty()
         return LoginScheme(
             transform = transform,
             userField = paramField(params, "UserName", "Username") ?: "UserName",
@@ -356,6 +442,15 @@ object LoginSchemeDetector {
             getRandCntPresent = text.contains("GetRandCnt", ignoreCase = true),
             getRandCntShape = getRandCntShape(text),
             submitFieldNames = params.map { it.first }.distinct(),
+            recipeFields = recipe,
+            recipeConfident = confident,
+            ambiguityReason = if (confident) null else
+                "recipe ambiguous: missing " + missing.joinToString(", "),
+            formInputNames = formInputNames(pageHtml),
+            cookieNames = cookieNames(text),
+            submitCalls = submitCalls(text),
+            passwordExprShape = passwordExprShape(text, params),
+            stModifyShape = stModifyShape(text),
         )
     }
 
@@ -629,12 +724,21 @@ object LoginSchemeDetector {
             ).findAll(body).map {
                 it.groupValues[1] to it.groupValues[2]
             }.toList()
-            Regex("""new\s+stModifyUserInfo\s*\(([^;]*?)\)\s*;""")
-                .findAll(text).forEach { call ->
-                    val args = splitTopLevelCommas(call.groupValues[1])
+            // Balanced-paren call parsing: args may span lines and
+            // contain nested calls/semicolons in strings, which the
+            // old [^;]* regex silently missed (v1.0.7 evidence).
+            callArguments(text, "new\\s+stModifyUserInfo")
+                .forEach { args ->
                     props.forEach { (field, param) ->
                         val idx = paramNames.indexOf(param)
                         if (idx in args.indices) out += field to args[idx]
+                    }
+                    // No this.<Field> mapping parsed: fall back to
+                    // param names themselves as field names.
+                    if (props.isEmpty()) {
+                        paramNames.forEachIndexed { idx, param ->
+                            if (idx in args.indices) out += param to args[idx]
+                        }
                     }
                 }
         }
@@ -656,7 +760,297 @@ object LoginSchemeDetector {
         ).findAll(text).forEach {
             out += it.groupValues[1].trim() to it.groupValues[2].trim()
         }
+        // jQuery: $('#Field').val(expr) / jQuery('#Field').val(expr)
+        Regex(
+            """\$\s*\(\s*['"]#([\w$.]+)['"]\s*\)\s*\.val\s*\(\s*([^;\n]{1,200}?)\)\s*;""",
+        ).findAll(text).forEach {
+            out += it.groupValues[1].trim() to it.groupValues[2].trim()
+        }
+        // querySelector('#Field').value = expr
+        Regex(
+            """querySelector\s*\(\s*['"]#([\w$.]+)['"]\s*\)\s*\.value\s*=\s*([^;\n]{1,200})""",
+        ).findAll(text).forEach {
+            out += it.groupValues[1].trim() to it.groupValues[2].trim()
+        }
+        // Bare known-field assignments inside with(form){...} blocks.
+        Regex(
+            """(?m)^\s*(UserName|PassWord|Password|Language|x\.X_HW_Token)\.value\s*=\s*([^;\n]{1,200})""",
+        ).findAll(text).forEach {
+            out += it.groupValues[1].trim() to it.groupValues[2].trim()
+        }
         return out
+    }
+
+    // ---- v1.0.8 recipe reconstruction -----------------------------------
+
+    /** HTML form input names/ids (names only, page HTML only). */
+    fun formInputNames(html: String): List<String> =
+        Regex("""<input[^>]*>""", RegexOption.IGNORE_CASE)
+            .findAll(html).mapNotNull { tag ->
+                Regex("""(?:name|id)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(tag.value)?.groupValues?.get(1)?.trim()
+            }.filter { it.isNotEmpty() }.distinct().take(24).toList()
+
+    /** Cookie names assigned by page JS (names only). */
+    fun cookieNames(text: String): List<String> {
+        val names = LinkedHashSet<String>()
+        Regex("""document\.cookie\s*=\s*([^;\n]{1,300})""")
+            .findAll(text).forEach { assign ->
+                Regex("""['"]([A-Za-z_][\w-]*)=[^'"]*['"]""")
+                    .findAll(assign.groupValues[1])
+                    .forEach { names += it.groupValues[1] }
+            }
+        return names.take(12).toList()
+    }
+
+    /** Function calls inside SubmitForm/Submit, in order (names only). */
+    fun submitCalls(text: String): List<String> {
+        val body = functionBody(text, "SubmitForm")
+            ?: functionBody(text, "Submit") ?: return emptyList()
+        return Regex("""([A-Za-z_$][\w$]*)\s*\(""")
+            .findAll(body).map { it.groupValues[1] }
+            .filter { it !in setOf("if", "for", "while", "return", "function") }
+            .take(24).toList()
+    }
+
+    /** stModifyUserInfo params + call-site arg kinds (no values). */
+    fun stModifyShape(text: String): String {
+        val ctor = Regex("""function\s+stModifyUserInfo\s*\(([^)]*)\)""")
+            .find(text) ?: return "absent"
+        val params = ctor.groupValues[1].split(',')
+            .map { it.trim() }.filter { it.isNotEmpty() }
+        val body = functionBody(text, "stModifyUserInfo").orEmpty()
+        val props = Regex("""this\.([A-Za-z_$][\w$.]*)\s*=\s*([A-Za-z_$][\w$]*)""")
+            .findAll(body).map { "${it.groupValues[1]}=${it.groupValues[2]}" }
+            .toList()
+        val callArgs = callArguments(text, "new\\s+stModifyUserInfo")
+            .firstOrNull().orEmpty()
+        val kinds = callArgs.map { classifyKind(it, text) }
+        return "params(${params.joinToString(",")})" +
+            " props(${props.joinToString(",").ifEmpty { "none" }})" +
+            " callArgs(${kinds.joinToString(",").ifEmpty { "none" }})"
+    }
+
+    /** Password expression shape with values abstracted away. */
+    fun passwordExprShape(
+        text: String,
+        params: List<Pair<String, String>>,
+    ): String {
+        val expr = params.firstOrNull { (field, _) ->
+            field.contains("password", true) || field.contains("PassWord")
+        }?.second ?: return "unknown"
+        return shapeOf(resolveExpr(expr, text))
+    }
+
+    private fun shapeOf(expr: String): String {
+        var shape = expr.trim()
+        shape = shape.replace(
+            Regex("""['"][^'"]*['"]"""), "'lit'",
+        )
+        shape = shape.replace(
+            Regex("""(?i)[\w$.]*txt_Password[\w$.]*|Password\.value|getValue\([^)]*\)"""),
+            "pwd",
+        )
+        shape = shape.replace(
+            Regex("""(?i)[\w$.]*txt_Username[\w$.]*|Username\.value"""),
+            "user",
+        )
+        shape = shape.replace(Regex("""\bcnt\b|GetRandCnt\(\)"""), "cnt")
+        return shape.replace(Regex("""\s+"""), " ").take(80)
+            .ifEmpty { "unknown" }
+    }
+
+    /** Resolve a bare variable to its assignment RHS (one level loop). */
+    private fun resolveExpr(expr: String, text: String): String {
+        var current = expr.trim()
+        repeat(4) {
+            if (!Regex("""^[A-Za-z_$][\w$]*$""").matches(current)) {
+                return current
+            }
+            val rhs = Regex(
+                """\b${Regex.escape(current)}\s*=\s*([^;\n]{1,240})""",
+            ).findAll(text).map { it.groupValues[1].trim() }
+                .firstOrNull {
+                    !it.contains("getElementById", true) &&
+                        !it.contains("querySelector", true)
+                } ?: return current
+            current = rhs
+        }
+        return current
+    }
+
+    /** Classify a submit value expression by what it carries. */
+    fun classifyKind(rawExpr: String, text: String): String {
+        val expr = resolveExpr(rawExpr, text)
+        val lower = expr.lowercase()
+        return when {
+            lower.contains("txt_password") ||
+                Regex("""\bpassword\b""").containsMatchIn(lower) &&
+                (lower.contains("value") || lower.contains("md5") ||
+                    lower.contains("base64")) -> "password-expr"
+            lower.contains("txt_username") ||
+                Regex("""\busername\b""").containsMatchIn(lower) &&
+                lower.contains("value") -> "username"
+            lower.contains("getrandcnt") ||
+                Regex("""\bcnt\b|\bnonce\b|\btoken\b""")
+                    .containsMatchIn(lower) -> "nonce"
+            lower.contains("language") || lower.contains("english") ->
+                "language"
+            Regex("""^['"][^'"]*['"]$""").matches(expr.trim()) ->
+                "literal-len${expr.trim().length - 2}"
+            Regex("""^\d+$""").matches(expr.trim()) -> "number"
+            else -> "expr"
+        }
+    }
+
+    /**
+     * Ordered recipe fields from every parsed submit construction.
+     * Div* assignments are error-display divs, not submit fields.
+     */
+    private fun buildRecipe(
+        text: String,
+        params: List<Pair<String, String>>,
+        nonce: String?,
+    ): List<RecipeField> {
+        val out = mutableListOf<RecipeField>()
+        for ((field, expr) in params) {
+            if (field.startsWith("Div", ignoreCase = true)) continue
+            val resolved = resolveExpr(expr, text)
+            val kind = when {
+                field.contains("password", true) ||
+                    classifyKind(expr, text) == "password-expr" ->
+                    RecipeFieldKind.PASSWORD
+                field.contains("username", true) ||
+                    classifyKind(expr, text) == "username" ->
+                    RecipeFieldKind.USERNAME
+                field.contains("language", true) ->
+                    RecipeFieldKind.LANGUAGE
+                field.contains("token", true) ||
+                    classifyKind(expr, text) == "nonce" ->
+                    RecipeFieldKind.NONCE
+                Regex("""^['"]([^'"]*)['"]$""")
+                    .matchEntire(resolved.trim()) != null ->
+                    RecipeFieldKind.LITERAL
+                else -> RecipeFieldKind.UNKNOWN
+            }
+            val literal = if (kind == RecipeFieldKind.LITERAL) {
+                Regex("""^['"]([^'"]*)['"]$""")
+                    .matchEntire(resolved.trim())?.groupValues?.get(1)
+            } else {
+                null
+            }
+            // A password field whose expression never mentions the
+            // password input is not a proven password field.
+            val provenKind = if (kind == RecipeFieldKind.PASSWORD &&
+                classifyKind(expr, text) != "password-expr" &&
+                !resolved.contains("base64encode", true) &&
+                !resolved.contains("md5", true)
+            ) {
+                RecipeFieldKind.UNKNOWN
+            } else {
+                kind
+            }
+            out += RecipeField(field, provenKind, literal)
+        }
+        return out.distinctBy { it.name.lowercase() }
+    }
+
+    /**
+     * Object-literal submit data: `$.ajax({data:{UserName:…, …}})`,
+     * `$.post(url, {…})`, `data: {…}` — field to expression.
+     */
+    fun objectLiteralFields(text: String): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        val dataBlocks = mutableListOf<String>()
+        Regex("""data\s*:\s*\{""").findAll(text).forEach { match ->
+            balancedBlock(text, match.range.last)?.let { dataBlocks += it }
+        }
+        Regex("""\$\.(?:post|get)\s*\(""").findAll(text).forEach { match ->
+            val args = callArgumentsAt(text, match.range.last)
+            args.getOrNull(1)?.trim()?.takeIf { it.startsWith("{") }
+                ?.let { dataBlocks += it.removeSurrounding("{", "}") }
+        }
+        for (block in dataBlocks) {
+            for (entry in splitTopLevelCommas(block)) {
+                val colon = topLevelColon(entry)
+                if (colon <= 0) continue
+                val key = entry.substring(0, colon).trim()
+                    .trim('\'', '"')
+                val value = entry.substring(colon + 1).trim()
+                if (key.isNotEmpty() && value.isNotEmpty()) out += key to value
+            }
+        }
+        return out
+    }
+
+    private fun topLevelColon(expr: String): Int {
+        var depth = 0
+        var quote: Char? = null
+        for (i in expr.indices) {
+            val c = expr[i]
+            when {
+                quote != null -> if (c == quote) quote = null
+                c == '\'' || c == '"' -> quote = c
+                c == '(' || c == '{' || c == '[' -> depth++
+                c == ')' || c == '}' || c == ']' -> depth--
+                c == ':' && depth == 0 -> return i
+            }
+        }
+        return -1
+    }
+
+    /** Contents of the brace block whose opening brace is at [open]. */
+    private fun balancedBlock(text: String, open: Int): String? {
+        if (open !in text.indices || text[open] != '{') return null
+        var depth = 0
+        var quote: Char? = null
+        for (i in open until text.length) {
+            val c = text[i]
+            when {
+                quote != null -> if (c == quote) quote = null
+                c == '\'' || c == '"' -> quote = c
+                c == '{' -> depth++
+                c == '}' -> {
+                    depth--
+                    if (depth == 0) return text.substring(open + 1, i)
+                }
+            }
+        }
+        return null
+    }
+
+    /** Argument lists of every call matching [namePattern]. */
+    private fun callArguments(
+        text: String,
+        namePattern: String,
+    ): List<List<String>> =
+        Regex("""$namePattern\s*\(""").findAll(text)
+            .map { callArgumentsAt(text, it.range.last) }
+            .filter { it.isNotEmpty() }
+            .toList()
+
+    /** Split the argument list whose opening paren is at [open]. */
+    private fun callArgumentsAt(text: String, open: Int): List<String> {
+        if (open !in text.indices || text[open] != '(') return emptyList()
+        var depth = 0
+        var quote: Char? = null
+        for (i in open until text.length) {
+            val c = text[i]
+            when {
+                quote != null -> if (c == quote) quote = null
+                c == '\'' || c == '"' -> quote = c
+                c == '(' -> depth++
+                c == ')' -> {
+                    depth--
+                    if (depth == 0) {
+                        return splitTopLevelCommas(
+                            text.substring(open + 1, i),
+                        ).filter { it.isNotEmpty() }
+                    }
+                }
+            }
+        }
+        return emptyList()
     }
 
     private fun splitTopLevelCommas(expr: String): List<String> {
@@ -791,6 +1185,12 @@ object LoginSchemeDetector {
     private fun loginAction(text: String): Pair<String, String?> {
         val raw = Regex("""setAction\s*\(\s*['"]([^'"]*login\.cgi[^'"]*)['"]""")
             .find(text)?.groupValues?.get(1)
+            ?: Regex("""\.action\s*=\s*['"]([^'"]*login\.cgi[^'"]*)['"]""")
+                .find(text)?.groupValues?.get(1)
+            ?: Regex("""url\s*:\s*['"]([^'"]*login\.cgi[^'"]*)['"]""")
+                .find(text)?.groupValues?.get(1)
+            ?: Regex("""\$\.(?:post|get)\s*\(\s*['"]([^'"]*login\.cgi[^'"]*)['"]""")
+                .find(text)?.groupValues?.get(1)
             ?: Regex("""action\s*=\s*["']([^"']*login\.cgi[^"']*)["']""", RegexOption.IGNORE_CASE)
                 .find(text)?.groupValues?.get(1)
             ?: return "/login.cgi" to null

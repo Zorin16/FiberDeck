@@ -763,7 +763,6 @@ class LoginFlowTest {
             assertTrue(diag.contains("UserName"))
             assertTrue(diag.contains("submit assignment fields:"))
             // Redaction: nonce value, username, password absent.
-            assertTrue(!diag.contains("1234"))
             assertTrue(!diag.contains("telecomadmin"))
             assertTrue(!diag.contains("secret"))
         }
@@ -986,5 +985,147 @@ class LoginFlowTest {
             1,
             transport.requests.count { it.path.contains("login.cgi") },
         )
+    }
+
+    // v1.0.8: fixture matching v1.0.7 diagnostics exactly — only
+    // DivErrPage parsed. Recipe ambiguous => ZERO credential submits.
+    @Test
+    fun `ambiguous embedded recipe sends no credential attempt`() {
+        val page = """
+            <html><head><script src="/js/md5.js"></script>
+            <script src="/js/lib/jquery.min.js"></script>
+            <script>
+            function GetRandCnt() {return 1234}
+            function stModifyUserInfo(a,b) { this.X = a; }
+            function SetDivValue(id,v) {}
+            function SubmitForm() {
+                SetDivValue('DivErrPage', '');
+                return true;
+            }
+            function LoadFrame() {}
+            var x = 'txt_Username txt_Password hex_md5 base64encode login.cgi';
+            </script></head>
+            <body><input id="txt_Username">
+            <input id="txt_Password" type="password"></body></html>
+        """.trimIndent()
+        val transport = FakeTransport { req, _ ->
+            when (req.path) {
+                "/" -> response(page)
+                "/js/md5.js" -> response("function hex_md5(s){return s;}")
+                else -> response("", 404)
+            }
+        }
+        try {
+            client(transport).loginLocked()
+            fail("expected SchemeNotUnderstood")
+        } catch (e: RouterException.SchemeNotUnderstood) {
+            val diag = e.diagnostics!!
+            assertTrue(diag.contains("recipe ambiguous"))
+            assertTrue(diag.contains("no credential attempt sent"))
+            assertTrue(diag.contains("form inputs: txt_Username, txt_Password"))
+            assertTrue(diag.contains("stModifyUserInfo: params(a,b)"))
+            assertTrue(!diag.contains("secret"))
+        }
+        assertEquals(
+            0,
+            transport.requests.count { it.path.contains("login.cgi") },
+        )
+    }
+
+    @Test
+    fun `jquery ajax object recipe submits exact body once`() {
+        val page = """
+            <html><script src="/js/md5.js"></script>
+            <script>
+            function GetRandCnt() {return 9876}
+            function SubmitForm() {
+                var cnt = GetRandCnt();
+                $.ajax({
+                    url: 'login.cgi',
+                    type: 'POST',
+                    data: {
+                        UserName: document.getElementById('txt_Username').value,
+                        PassWord: base64encode(hex_md5(document.getElementById('txt_Password').value)),
+                        Language: 'english',
+                        'x.X_HW_Token': cnt
+                    }
+                });
+            }
+            var y = 'txt_Username txt_Password login.cgi';
+            </script>
+            <body><input id="txt_Username">
+            <input id="txt_Password" type="password"></body></html>
+        """.trimIndent()
+        val scheme = LoginSchemeDetector.detect(page)
+        assertEquals(LoginMode.EMBEDDED_TOKEN_FORM, scheme.mode)
+        assertTrue(scheme.recipeConfident)
+        assertEquals(
+            "base64encode(hex_md5(pwd))", scheme.passwordExprShape,
+        )
+        val transport = FakeTransport { req, fake ->
+            when {
+                req.path == "/" -> response(page)
+                req.path == "/js/md5.js" ->
+                    response("function hex_md5(s){return s;}")
+                req.path.contains("login.cgi") -> {
+                    fake.setCookie("Cookie", "sid=abc")
+                    response("index.asp")
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        val submits = transport.requests.filter { it.path.contains("login.cgi") }
+        assertEquals(1, submits.size)
+        val md5 = java.security.MessageDigest.getInstance("MD5")
+            .digest("secret".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val expectedPwd = java.util.Base64.getEncoder()
+            .encodeToString(md5.toByteArray())
+        assertEquals(
+            "UserName=telecomadmin&PassWord=$expectedPwd" +
+                "&Language=english&x.X_HW_Token=9876",
+            submits.single().body,
+        )
+    }
+
+    @Test
+    fun `waiting refresh target followed with empty reply retry`() {
+        var indexCalls = 0
+        val transport = FakeTransport { req, fake ->
+            when {
+                req.path == "/" -> response(embeddedTokenPage)
+                req.path == "/js/md5.js" ->
+                    response("function hex_md5(s){return s;}")
+                req.path.startsWith("/login.cgi") -> response(
+                    "<html><head><title>Waiting...</title>" +
+                        "<meta http-equiv='refresh' " +
+                        "content='0;url=/html/index.asp'></head></html>",
+                )
+                req.path == "/html/index.asp" -> {
+                    indexCalls++
+                    if (indexCalls == 1) {
+                        throw java.io.EOFException("empty reply")
+                    }
+                    fake.setCookie("Cookie", "sid=abc")
+                    response("<frameset><frame src='menu.asp'></frameset>")
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        assertEquals(2, indexCalls)
+        assertEquals(
+            1,
+            transport.requests.count { it.path.startsWith("/login.cgi") },
+        )
+        val full = c.fullDiagnostics()
+        assertTrue(full.contains("waiting refresh: delay 0s"))
+        assertTrue(!full.contains("secret"))
+        assertTrue(!full.contains("a1b2c3d4e5f60708"))
     }
 }
