@@ -7,6 +7,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,9 +53,7 @@ fun SectionCard(
         // Smooth expand/collapse whenever card content changes size.
         modifier = modifier
             .fillMaxWidth()
-            .androidx.compose.animation.animateContentSize(
-                androidx.compose.animation.core.tween(300),
-            ),
+            .animateContentSize(tween(300)),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -105,9 +104,7 @@ fun UnavailableCard(title: String, reason: String, modifier: Modifier = Modifier
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .androidx.compose.animation.animateContentSize(
-                androidx.compose.animation.core.tween(300),
-            ),
+            .animateContentSize(tween(300)),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
