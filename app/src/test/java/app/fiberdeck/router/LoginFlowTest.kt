@@ -661,6 +661,118 @@ class LoginFlowTest {
         assertEquals(2, rootFetches)
     }
 
+    // v1.0.6 diagnostics fixture: GetRandCnt returns a 4-digit
+    // NUMBER, no addParameter — SubmitForm builds the submit via
+    // stModifyUserInfo + hidden-field assignments.
+    private val numericNoncePage = """
+        <html><head>
+        <script src="/js/md5.js"></script>
+        <script src="/js/lib/jquery.min.js"></script>
+        <script>
+        function GetRandCnt() { return 1234; }
+        function base64encode(str) { return str; }
+        function stModifyUserInfo(UserName, PassWord, Language, Token) {
+            this.UserName = UserName;
+            this.PassWord = PassWord;
+            this.Language = Language;
+            this.x.X_HW_Token = Token;
+        }
+        function SubmitForm() {
+            var Username = document.getElementById('txt_Username');
+            var Password = document.getElementById('txt_Password');
+            var cnt = GetRandCnt();
+            var pwd = base64encode(Password.value);
+            var info = new stModifyUserInfo(Username.value, pwd, 'english', cnt);
+            document.getElementById('UserName').value = info.UserName;
+            document.getElementById('PassWord').value = info.PassWord;
+            document.getElementById('Language').value = info.Language;
+            document.getElementById('x.X_HW_Token').value = cnt;
+            document.forms[0].action = 'login.cgi?RequestFile=html/index.asp';
+            document.forms[0].submit();
+            return true;
+        }
+        </script></head>
+        <body><form method="post">
+        <input id="txt_Username"><input id="txt_Password" type="password">
+        <input type="hidden" id="UserName"><input type="hidden" id="PassWord">
+        <input type="hidden" id="Language">
+        <input type="hidden" id="x.X_HW_Token">
+        </form></body></html>
+    """.trimIndent()
+
+    @Test
+    fun `numeric GetRandCnt nonce submits exact body once`() {
+        val scheme = LoginSchemeDetector.detect(numericNoncePage)
+        assertEquals(LoginMode.EMBEDDED_TOKEN_FORM, scheme.mode)
+        // 4-digit numeric nonce accepted verbatim (v1.0.6 rejected
+        // it with a length>=8 guard and sent no attempt).
+        assertEquals("1234", scheme.embeddedNonce)
+        assertEquals("1234", scheme.embeddedToken)
+        assertEquals("return number len 4", scheme.getRandCntShape)
+        assertEquals(PasswordTransform.BASE64, scheme.transform)
+        assertEquals("x.X_HW_Token", scheme.tokenField)
+        assertTrue(scheme.submitFieldNames.contains("UserName"))
+        assertTrue(scheme.submitFieldNames.contains("PassWord"))
+        assertTrue(scheme.submitFieldNames.contains("x.X_HW_Token"))
+
+        val transport = FakeTransport { req, fake ->
+            when {
+                req.path == "/" -> response(numericNoncePage)
+                req.path.startsWith("/js/") -> response("// js")
+                req.path.startsWith("/login.cgi") -> {
+                    fake.setCookie("Cookie", "sid=abc:Language:english:id=1")
+                    response("<html>index.asp</html>")
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        val submits = transport.requests.filter { it.path.startsWith("/login.cgi") }
+        assertEquals(1, submits.size)
+        assertEquals(
+            "UserName=telecomadmin&PassWord=c2VjcmV0" +
+                "&Language=english&x.X_HW_Token=1234",
+            submits.single().body,
+        )
+    }
+
+    @Test
+    fun `numeric nonce rejection diagnostics redact nonce value`() {
+        val transport = FakeTransport { req, _ ->
+            when {
+                req.path == "/" -> response(numericNoncePage)
+                req.path.startsWith("/js/") -> response("// js")
+                req.path.startsWith("/login.cgi") -> response(
+                    "<html><head><title>Login</title></head>" +
+                        "<input id=\"txt_Password\"></html>",
+                )
+                else -> response("", 404)
+            }
+        }
+        try {
+            client(transport).loginLocked()
+            fail("expected BadCredentials")
+        } catch (e: RouterException.BadCredentials) {
+            val diag = e.diagnostics!!
+            assertTrue(diag.contains("chosen mode: EMBEDDED_TOKEN_FORM"))
+            assertTrue(diag.contains("GetRandCnt nonce found (return number len 4)"))
+            assertTrue(diag.contains("token field x.X_HW_Token"))
+            assertTrue(diag.contains("fields "))
+            assertTrue(diag.contains("UserName"))
+            assertTrue(diag.contains("submit assignment fields:"))
+            // Redaction: nonce value, username, password absent.
+            assertTrue(!diag.contains("1234"))
+            assertTrue(!diag.contains("telecomadmin"))
+            assertTrue(!diag.contains("secret"))
+        }
+        assertEquals(
+            1,
+            transport.requests.count { it.path.startsWith("/login.cgi") },
+        )
+    }
+
     @Test
     fun `unreadable GetRandCnt sends no credential attempt`() {
         val page = embeddedTokenPage.replace(

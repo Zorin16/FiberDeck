@@ -4,6 +4,26 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.0.7] — 2026-12-30
+
+v1.0.6 diagnostics breakthrough: attempt protection worked — no
+credential attempt was sent. The page's inline functions include
+SubmitForm, stModifyUserInfo and SetDivValue; addParameter fields:
+none; and `GetRandCnt definition: return number len 4`. So this
+firmware's GetRandCnt() returns a 4-digit NUMBER, which v1.0.6
+extraction rejected with a length>=8 guard. v1.0.7 accepts a
+numeric (or any) value the GetRandCnt definition itself returns,
+verbatim as a string, and parses SubmitForm/stModifyUserInfo
+submit construction (constructor this.<Field> mapping,
+getElementById/form hidden-field .value assignments, SetDivValue)
+for field names, token placement and password transform instead
+of relying on addParameter alone. Diagnostics scheme line now
+reports nonce kind/length and parsed field names (never values).
+Waiting... follow+verify, sequential/close/timeouts and exactly
+one credential attempt unchanged; unreadable nonce still sends
+nothing. Login unconfirmed until retest — browser login first to
+reset the counter, then one Connect.
+
 ## [1.0.6] — 2026-12-30
 
 v1.0.5 diagnostics from the user's plain HG8245: same 13,775-byte

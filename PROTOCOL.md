@@ -574,3 +574,19 @@ logs in as telecomadmin but feature-detects anyway.
   per tap otherwise. Login unconfirmed until v1.0.6 retest;
   4 credential attempts consumed — browser login first to reset
   the counter, then one Connect.
+- v1.0.6 diagnostics (verbatim essentials): inline functions
+  GetRandCnt, MD5, stModifyUserInfo, base64encode, isValidAscii,
+  SetDivValue, setErrorStatus, base64decode, SubmitForm, LoadFrame,
+  init, onHandleKeyDown, onChangeLanguage (+ md5 lib); scripts
+  seen only /js/md5.js + jquery (skipped); addParameter fields:
+  none; chosen NO_TOKEN_FORM; `GetRandCnt definition: return
+  number len 4`; `no credential attempt sent (nonce unreadable)`.
+  So GetRandCnt() returns a 4-digit number and the submit is built
+  via SubmitForm/stModifyUserInfo/hidden fields, not addParameter.
+- v1.0.7: numeric GetRandCnt return accepted verbatim (the
+  length>=8 extraction guard was the bug); SubmitForm/
+  stModifyUserInfo/SetDivValue assignments parsed for field
+  names, token placement and password transform; diagnostics
+  report nonce kind/len + field names, never values. Attempt
+  protection, Waiting... follow+verify and one-attempt rule
+  unchanged. Login unconfirmed until v1.0.7 retest.

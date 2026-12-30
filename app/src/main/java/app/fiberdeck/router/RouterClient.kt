@@ -126,6 +126,8 @@ class RouterClient(
             transform = scheme.transform.name,
             actionPath = scheme.loginPath,
             queryKeys = scheme.loginQueryKeys(),
+            nonceShape = scheme.getRandCntShape,
+            fieldNames = scheme.submitFieldNames,
         )
         diag.note("GetRandCnt definition: ${scheme.getRandCntShape}")
         if (scheme.getRandCntPresent && scheme.embeddedNonce == null &&
@@ -554,6 +556,10 @@ class RouterClient(
         diag.note(
             "addParameter fields: " +
                 LoginSchemeDetector.addParameters(allText)
+                    .map { it.first }.distinct()
+                    .joinToString(", ").ifEmpty { "none" } +
+                "; submit assignment fields: " +
+                LoginSchemeDetector.submitAssignments(allText)
                     .map { it.first }.distinct()
                     .joinToString(", ").ifEmpty { "none" },
         )

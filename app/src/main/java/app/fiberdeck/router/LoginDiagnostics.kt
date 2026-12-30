@@ -56,9 +56,13 @@ class LoginDiagnostics {
         transform: String,
         actionPath: String,
         queryKeys: List<String>,
+        nonceShape: String = "",
+        fieldNames: List<String> = emptyList(),
     ) {
         lines += "scheme: GetRandCnt nonce ${if (nonceFound) "found" else "not found"}" +
+            (if (nonceShape.isNotEmpty()) " ($nonceShape)" else "") +
             ", token field $tokenField, password transform $transform" +
+            ", fields ${fieldNames.joinToString(",").ifEmpty { "none parsed" }}" +
             ", form action ${cleanPath(actionPath)}" +
             if (queryKeys.isEmpty()) "" else " query keys ${queryKeys.joinToString(",")}"
     }

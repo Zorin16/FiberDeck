@@ -82,6 +82,8 @@ data class LoginScheme(
     val getRandCntPresent: Boolean = false,
     /** Redacted shape of the GetRandCnt definition, for diagnostics. */
     val getRandCntShape: String = "absent",
+    /** Submit field names parsed from the page JS (names only). */
+    val submitFieldNames: List<String> = emptyList(),
 ) {
     fun encodePassword(password: String): String =
         encodePassword(password, embeddedNonce.orEmpty())
@@ -283,7 +285,8 @@ object LoginSchemeDetector {
             ?: "english"
         val nonce = embeddedNonce(text)
         val noncePath = nonceEndpoint(text)
-        val params = addParameters(text)
+        val params = (addParameters(text) + submitAssignments(text))
+            .distinctBy { it.first.lowercase() }
         // Looser than v1.0.3 (which required nonce + RndSecurityFormat
         // + rid= all present and missed this firmware): a nonce source
         // plus any rid-construction hint, in page or any fetched
@@ -352,6 +355,7 @@ object LoginSchemeDetector {
             noncePath = noncePath,
             getRandCntPresent = text.contains("GetRandCnt", ignoreCase = true),
             getRandCntShape = getRandCntShape(text),
+            submitFieldNames = params.map { it.first }.distinct(),
         )
     }
 
@@ -370,8 +374,13 @@ object LoginSchemeDetector {
     private fun embeddedNonce(text: String): String? {
         getRandCntBody(text)?.let { body ->
             returnExpression(body)?.let { expr ->
+                // v1.0.6 diagnostics: this firmware's GetRandCnt
+                // returns a 4-digit NUMBER. The old length>=8 guard
+                // rejected it and attempt protection (correctly)
+                // sent nothing. A value the definition itself
+                // returns is trusted verbatim, any length.
                 evalStringExpr(expr, body, text, 0)
-                    ?.takeIf { it.length >= 8 && !it.contains('<') }
+                    ?.takeIf { it.isNotEmpty() && !it.contains('<') }
                     ?.let { return it }
             }
         }
@@ -381,7 +390,8 @@ object LoginSchemeDetector {
             RegexOption.IGNORE_CASE,
         ).find(text)?.groupValues?.get(1)?.let { expr ->
             evalStringExpr(expr, text, text, 0)
-                ?.takeIf { it.length >= 8 }?.let { return it }
+                ?.takeIf { it.isNotEmpty() && !it.contains('<') }
+                ?.let { return it }
         }
         // Any rand/cnt/nonce-named assignment of a literal/concat.
         Regex(
@@ -401,11 +411,14 @@ object LoginSchemeDetector {
         }.firstOrNull { it.length >= 8 && !it.contains('<') }
     }
 
-    /** Body of the GetRandCnt definition, brace-matched, or null. */
-    private fun getRandCntBody(text: String): String? {
+    private fun getRandCntBody(text: String): String? =
+        functionBody(text, "GetRandC(?:nt|ount)")
+
+    /** Body of a named function definition, brace-matched, or null. */
+    private fun functionBody(text: String, namePattern: String): String? {
         val def = Regex(
-            """(?:function\s+GetRandC(?:nt|ount)\s*\([^)]*\)""" +
-                """|(?:window\.|var\s+|let\s+|const\s+)?GetRandC(?:nt|ount)\s*=\s*function\s*\([^)]*\))""" +
+            """(?:function\s+$namePattern\s*\(([^)]*)\)""" +
+                """|(?:window\.|var\s+|let\s+|const\s+)?$namePattern\s*=\s*function\s*\(([^)]*)\))""" +
                 """\s*\{""",
             RegexOption.IGNORE_CASE,
         ).find(text) ?: return null
@@ -590,6 +603,84 @@ object LoginSchemeDetector {
             .map { it.groupValues[1].trim() to it.groupValues[2].trim() }
             .toList()
 
+    /**
+     * Submit fields built without addParameter (v1.0.6 diagnostics:
+     * addParameter fields: none, but SubmitForm + stModifyUserInfo +
+     * SetDivValue exist). Parses, in order:
+     *  - `new stModifyUserInfo(a, b, …)` mapped through the
+     *    constructor's `this.<Field> = <param>` assignments;
+     *  - `document.getElementById('Field').value = expr` and
+     *    `<form>.<Field>.value = expr` hidden-field assignments;
+     *  - `SetDivValue('Field', expr)`.
+     * Returns field name to value expression, like addParameters.
+     */
+    fun submitAssignments(text: String): List<Pair<String, String>> {
+        val out = mutableListOf<Pair<String, String>>()
+        // stModifyUserInfo constructor mapping.
+        val ctor = Regex(
+            """function\s+stModifyUserInfo\s*\(([^)]*)\)\s*\{""",
+        ).find(text)
+        if (ctor != null) {
+            val paramNames = ctor.groupValues[1].split(',')
+                .map { it.trim() }.filter { it.isNotEmpty() }
+            val body = functionBody(text, "stModifyUserInfo").orEmpty()
+            val props = Regex(
+                """this\.([A-Za-z_$][\w$.]*)\s*=\s*([A-Za-z_$][\w$]*)\s*;""",
+            ).findAll(body).map {
+                it.groupValues[1] to it.groupValues[2]
+            }.toList()
+            Regex("""new\s+stModifyUserInfo\s*\(([^;]*?)\)\s*;""")
+                .findAll(text).forEach { call ->
+                    val args = splitTopLevelCommas(call.groupValues[1])
+                    props.forEach { (field, param) ->
+                        val idx = paramNames.indexOf(param)
+                        if (idx in args.indices) out += field to args[idx]
+                    }
+                }
+        }
+        Regex(
+            """getElementById\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\.value\s*=\s*([^;\n]{1,200})""",
+        ).findAll(text).forEach {
+            out += it.groupValues[1].trim() to it.groupValues[2].trim()
+        }
+        Regex(
+            """\b[A-Za-z_$][\w$]*\.([A-Za-z_$][\w$.]*)\.value\s*=\s*([^;\n]{1,200})""",
+        ).findAll(text).forEach {
+            val field = it.groupValues[1].trim()
+            if (!field.startsWith("txt_", ignoreCase = true)) {
+                out += field to it.groupValues[2].trim()
+            }
+        }
+        Regex(
+            """SetDivValue\s*\(\s*['"]([^'"]+)['"]\s*,\s*([^;]{0,200}?)\)\s*;""",
+        ).findAll(text).forEach {
+            out += it.groupValues[1].trim() to it.groupValues[2].trim()
+        }
+        return out
+    }
+
+    private fun splitTopLevelCommas(expr: String): List<String> {
+        val parts = mutableListOf<String>()
+        var depth = 0
+        var quote: Char? = null
+        var start = 0
+        for (i in expr.indices) {
+            val c = expr[i]
+            when {
+                quote != null -> if (c == quote) quote = null
+                c == '\'' || c == '"' -> quote = c
+                c == '(' -> depth++
+                c == ')' -> depth--
+                c == ',' && depth == 0 -> {
+                    parts += expr.substring(start, i)
+                    start = i + 1
+                }
+            }
+        }
+        parts += expr.substring(start)
+        return parts.map { it.trim() }
+    }
+
     private fun paramField(
         params: List<Pair<String, String>>,
         vararg names: String,
@@ -609,14 +700,27 @@ object LoginSchemeDetector {
         }?.second
             ?: Regex("""['"]PassWord['"]\s*[:=]\s*([^,;]{0,120})""")
                 .find(text)?.groupValues?.get(1)
-        val scope = assignment ?: text
+        // PassWord may be assigned a variable computed earlier in
+        // SubmitForm (var pwd = base64encode(...); ... = pwd).
+        val resolved = assignment?.trim()?.let { expr ->
+            if (Regex("""^[A-Za-z_$][\w$]*$""").matches(expr)) {
+                Regex(
+                    """\b${Regex.escape(expr)}\s*=\s*([^;\n]{1,200})""",
+                ).findAll(text).map { it.groupValues[1].trim() }
+                    .firstOrNull { !it.contains("getElementById", true) }
+                    ?: expr
+            } else {
+                expr
+            }
+        }
+        val scope = resolved ?: text
         // Nonce-salted variants: base64encode(hex_md5(pwd) + cnt) etc.
         // Only from the actual PassWord expression, never page-wide.
-        if (assignment != null &&
+        if (resolved != null &&
             (Regex("""\bcnt\b""").containsMatchIn(assignment) ||
                 assignment.contains("GetRandCnt", ignoreCase = true))
         ) {
-            val lower = assignment.lowercase()
+            val lower = resolved.lowercase()
             val md5At2 = lower.indexOf("md5")
             val cntAt = Regex("""\bcnt\b|getrandcnt""")
                 .find(lower)?.range?.first ?: -1
@@ -639,7 +743,7 @@ object LoginSchemeDetector {
         return when {
             // Both helpers wrap the password: outermost call wins the
             // order — base64encode(hex_md5(x)) vs hex_md5(base64encode(x)).
-            base64At >= 0 && md5At >= 0 && assignment != null ->
+            base64At >= 0 && md5At >= 0 && resolved != null ->
                 if (base64At < md5At) {
                     PasswordTransform.BASE64_OF_MD5_HEX
                 } else {
@@ -649,9 +753,9 @@ object LoginSchemeDetector {
             md5At >= 0 -> PasswordTransform.MD5_HEX
             Regex("""sha-?256\s*\(""", RegexOption.IGNORE_CASE).containsMatchIn(scope) ->
                 PasswordTransform.SHA256_HEX
-            assignment != null &&
-                (assignment.contains("getValue", ignoreCase = true) ||
-                    assignment.contains("value", ignoreCase = true)) ->
+            resolved != null &&
+                (resolved.contains("getValue", ignoreCase = true) ||
+                    resolved.contains("value", ignoreCase = true)) ->
                 PasswordTransform.PLAIN
             // No assignment found: fall back to helper presence, then to
             // the documented HG-series default.
