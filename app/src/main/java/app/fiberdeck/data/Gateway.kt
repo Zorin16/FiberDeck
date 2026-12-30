@@ -29,7 +29,13 @@ object Gateway {
         val gateway = link?.routes
             ?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }
             ?.gateway?.hostAddress
-            ?: link?.dhcpServerAddress?.hostAddress
+            ?: if (android.os.Build.VERSION.SDK_INT >=
+                android.os.Build.VERSION_CODES.R
+            ) {
+                link?.dhcpServerAddress?.hostAddress
+            } else {
+                null
+            }
         return NetworkState(onWifi = onWifi, gatewayIp = gateway, ssid = null)
     }
 

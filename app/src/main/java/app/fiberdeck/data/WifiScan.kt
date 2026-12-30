@@ -60,7 +60,11 @@ object WifiScan {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             listOf(Manifest.permission.NEARBY_WIFI_DEVICES)
         } else {
-            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            // Android requires fine and coarse to be requested together.
+            listOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+            )
         }
 
     fun hasScanPermission(context: Context): Boolean {

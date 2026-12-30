@@ -134,9 +134,15 @@ object AppLock {
                 BiometricManager.Authenticators.BIOMETRIC_WEAK or
                     BiometricManager.Authenticators.DEVICE_CREDENTIAL,
             )
-        } else {
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             @Suppress("DEPRECATION")
             builder.setDeviceCredentialAllowed(true)
+        } else {
+            // API 26-28: no device-credential fallback in the platform
+            // prompt; a negative button is required instead.
+            builder.setNegativeButton("Cancel", executor) { _, _ ->
+                onResult(false, null)
+            }
         }
         builder.build().authenticate(CancellationSignal(), executor, callback)
     }

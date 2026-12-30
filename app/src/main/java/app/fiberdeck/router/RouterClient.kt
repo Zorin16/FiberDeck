@@ -88,7 +88,7 @@ class RouterClient(
                 retryOnStaleConnection = false,
             )
             val token = tokenResponse.body
-                .trimStart('﻿', ' ', '\t', '\r', '\n')
+                .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
                 .trim()
             if (token.isEmpty() || token.contains('<')) {
                 throw RouterException.NotARouterPanel(host)

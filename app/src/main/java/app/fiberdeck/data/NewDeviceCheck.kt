@@ -109,6 +109,8 @@ object NewDeviceAlerts {
         )
     }
 
+    // Permission checked by notificationsAllowed() above the notify call.
+    @android.annotation.SuppressLint("MissingPermission")
     fun notifyNewDevice(context: Context, title: String, body: String, mac: String) {
         if (!notificationsAllowed(context)) return
         ensureChannels(context)
@@ -126,6 +128,7 @@ object NewDeviceAlerts {
         }
     }
 
+    @android.annotation.SuppressLint("MissingPermission")
     fun notifyAlertsPaused(context: Context, reason: String) {
         if (!notificationsAllowed(context)) return
         ensureChannels(context)

@@ -150,7 +150,7 @@ object PanelWrite {
 
     /** A GetRandToken response is a bare token; HTML means it is not one. */
     fun parseBareToken(body: String): String? {
-        val cleaned = body.trimStart('﻿', ' ', '\t', '\r', '\n').trim()
+        val cleaned = body.trimStart('\uFEFF', ' ', '\t', '\r', '\n').trim()
         if (cleaned.isEmpty() || cleaned.contains('<') || cleaned.contains(' ')) return null
         if (cleaned.length > 256) return null
         return cleaned

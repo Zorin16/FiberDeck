@@ -106,6 +106,8 @@ object AppSchedule {
         scheduler.cancel(JOB_ID)
     }
 
+    // Permission checked by NewDeviceAlerts.notificationsAllowed() below.
+    @android.annotation.SuppressLint("MissingPermission")
     fun notify(context: Context, title: String, body: String) {
         if (!NewDeviceAlerts.notificationsAllowed(context)) return
         val manager =
