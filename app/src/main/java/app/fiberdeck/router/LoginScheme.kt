@@ -848,11 +848,15 @@ object LoginSchemeDetector {
             Regex("""['"][^'"]*['"]"""), "'lit'",
         )
         shape = shape.replace(
-            Regex("""(?i)[\w$.]*txt_Password[\w$.]*|Password\.value|getValue\([^)]*\)"""),
+            Regex(
+                """(?i)(?:document\.)?getElementById\(\s*'lit'\s*\)(?:\.value)?|[\w$.]*txt_Password[\w$.]*|Password\.value|getValue\([^)]*\)""",
+            ),
             "pwd",
         )
         shape = shape.replace(
-            Regex("""(?i)[\w$.]*txt_Username[\w$.]*|Username\.value"""),
+            Regex(
+                """(?i)(?:document\.)?getElementById\(\s*'lit'\s*\)(?:\.value)?|[\w$.]*txt_Username[\w$.]*|Username\.value""",
+            ),
             "user",
         )
         shape = shape.replace(Regex("""\bcnt\b|GetRandCnt\(\)"""), "cnt")

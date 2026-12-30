@@ -287,6 +287,7 @@ class RouterClient(
         if (isWaitingPage(response)) {
             if (followWaiting(response, diag)) {
                 loggedIn = true
+                lastLoginDiagnostics = diag.render()
                 return
             }
         }

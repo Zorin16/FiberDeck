@@ -54,8 +54,8 @@ class LoginSchemeTest {
         // base64 of this password ends with '==' padding.
         val body = scheme.formBody("telecomadmin", "admintelecom1", "abc123")
         assertEquals(
-            "UserName=telecomadmin&PassWord=YWRtaW50ZWxlY29tMQ==" +
-                "&Language=english&x.X_HW_Token=abc123",
+            "x.X_HW_Token=abc123&UserName=telecomadmin&PassWord=YWRtaW50ZWxlY29tMQ==" +
+                "&Language=english",
             body,
         )
         assertFalse(body.contains("%3D"))
