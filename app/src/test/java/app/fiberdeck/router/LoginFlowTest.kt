@@ -1479,10 +1479,10 @@ class LoginFlowTest {
                     response("<html><frameset></frameset></html>")
                 req.path == "/html/status/deviceinfo.asp" -> {
                     featureHits++
-                    if (featureHits == 1) {
+                    if (featureHits == 2) {
                         response("x".repeat(53), 404)
                     } else {
-                        response("<html>device info page</html>")
+                        response("<html>stDeviceInfo page</html>")
                     }
                 }
                 else -> response("", 404)
@@ -1496,10 +1496,10 @@ class LoginFlowTest {
             }
         }
         assertEquals(200, code)
-        // v2.0.0: login verification consumes the 53-byte hit, the
-        // re-login verify reads it OK, then the feature read itself.
-        assertEquals(3, featureHits)
-        // Initial login + exactly one silent re-login, never a loop.
+        // v2.1.0: verify OK, feature read hits 53-byte expiry, one
+        // mid-session re-login + verify, feature read retries once.
+        assertEquals(4, featureHits)
+        // Initial login + exactly one mid-session re-login.
         assertEquals(
             2,
             transport.requests.count { it.path.contains("login.cgi") },
