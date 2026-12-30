@@ -4,4 +4,6 @@
     <cache-path name="qr" path="qr/" />
     <!-- OTA update APK handed to the system installer (Batch 4). -->
     <cache-path name="updates" path="updates/" />
+    <!-- Redacted diagnostics report shared via share sheet (v1.7.0). -->
+    <cache-path name="reports" path="reports/" />
 </paths>

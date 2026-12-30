@@ -65,6 +65,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -119,7 +120,7 @@ fun DeviceDetailScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item(key = "message") {
-            ActionMessageBanner(state.actionMessage, onDismissMessage)
+            ActionMessageBanner(state.actionMessage, onDismissMessage, state.fullDiagnostics)
         }
         item(key = "header") {
             DeviceHeader(
@@ -446,7 +447,11 @@ private fun DeviceHeader(
 }
 
 @Composable
-fun ActionMessageBanner(message: ActionMessage?, onDismiss: () -> Unit) {
+fun ActionMessageBanner(
+    message: ActionMessage?,
+    onDismiss: () -> Unit,
+    reportText: String? = null,
+) {
     AnimatedVisibility(
         visible = message != null,
         enter = fadeIn(tween(250)) + expandVertically(tween(250)),
@@ -509,6 +514,21 @@ fun ActionMessageBanner(message: ActionMessage?, onDismiss: () -> Unit) {
                         label = "actionMessageText",
                     ) { text ->
                         Text(text, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    // Inline report after a failed/unconfirmed action:
+                    // one tap to the share sheet, no copy-pasting.
+                    if (reportText != null &&
+                        message.kind != ActionMessageKind.CONFIRMED &&
+                        message.kind != ActionMessageKind.INFO
+                    ) {
+                        val context = LocalContext.current
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = { ShareReport.send(context, reportText) },
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("Send report to Muse")
+                        }
                     }
                 }
                 IconButton(onClick = onDismiss) {
@@ -662,19 +682,35 @@ private fun MacBlockCard(
                         else -> "listed, filter off/mode not confirmed"
                     },
                 )
+                // Toggle ON only when effectively blocked (listed +
+                // filter on + blacklist). Listed-but-off: OFF toggle,
+                // Activate primary, Remove secondary (v1.7.0).
+                val effective = filter.isEffectivelyBlocked(mac)
+                val listedInactive = filter.isListedButInactive(mac)
+                if (listedInactive) {
+                    Text(
+                        "Listed, filter off — tap Activate to turn the " +
+                            "block on. Activating will disconnect this " +
+                            "device from Wi-Fi.",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
                 BlockToggleRow(
                     label = "Wi-Fi blocked",
-                    checked = filter.isBlocked(mac) || entry != null,
+                    checked = effective,
                     enabled = !busy &&
                         enriched.device.linkType != LinkType.LAN,
                     onToggle = { want ->
-                        if (want && entry == null) onBlock()
-                        if (!want && entry != null) onUnblock()
+                        if (want && !effective) onBlock()
+                        if (!want && effective) onUnblock()
                     },
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (entry == null) {
-                        Button(
+                    when {
+                        entry == null -> Button(
                             onClick = onBlock,
                             enabled = !busy && enriched.device.linkType != LinkType.LAN,
                             shape = RoundedCornerShape(16.dp),
@@ -686,8 +722,29 @@ private fun MacBlockCard(
                             BusyIcon(state.busyAction == "macBlock", Icons.Rounded.WifiOff)
                             Text("Block from Wi-Fi")
                         }
-                    } else {
-                        OutlinedButton(
+                        listedInactive -> {
+                            Button(
+                                onClick = onBlock,
+                                enabled = !busy && enriched.device.linkType != LinkType.LAN,
+                                shape = RoundedCornerShape(16.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError,
+                                ),
+                            ) {
+                                BusyIcon(state.busyAction == "macBlock", Icons.Rounded.WifiOff)
+                                Text("Activate block")
+                            }
+                            OutlinedButton(
+                                onClick = onUnblock,
+                                enabled = !busy,
+                                shape = RoundedCornerShape(16.dp),
+                            ) {
+                                BusyIcon(state.busyAction == "macUnblock", Icons.Rounded.CheckCircle)
+                                Text("Remove entry")
+                            }
+                        }
+                        else -> OutlinedButton(
                             onClick = onUnblock,
                             enabled = !busy,
                             shape = RoundedCornerShape(16.dp),
@@ -783,32 +840,66 @@ private fun InternetBlockCard(
                     )
                     Spacer(Modifier.height(8.dp))
                 }
+                val effective = targetIp != null &&
+                    filter.isEffectivelyBlocked(targetIp)
+                val listedInactive = targetIp != null &&
+                    filter.isListedButInactive(targetIp)
+                if (listedInactive) {
+                    Text(
+                        "Rule listed, filter off — tap Activate to " +
+                            "turn the internet block on. The device " +
+                            "stays connected.",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
                 BlockToggleRow(
                     label = "Internet blocked (stays connected)",
-                    checked = rule != null,
+                    checked = effective,
                     enabled = !busy && targetIp != null,
                     onToggle = { want ->
-                        if (want && rule == null) onBlock()
-                        if (!want && rule != null) onUnblock()
+                        if (want && !effective) onBlock()
+                        if (!want && effective) onUnblock()
                     },
                 )
-                if (rule == null) {
-                    Button(
-                        onClick = onBlock,
-                        enabled = !busy && targetIp != null,
-                        shape = RoundedCornerShape(16.dp),
-                    ) {
-                        BusyIcon(state.busyAction == "ipBlock", Icons.Rounded.Block)
-                        Text("Block internet only")
-                    }
-                } else {
-                    OutlinedButton(
-                        onClick = onUnblock,
-                        enabled = !busy,
-                        shape = RoundedCornerShape(16.dp),
-                    ) {
-                        BusyIcon(state.busyAction == "ipUnblock", Icons.Rounded.CheckCircle)
-                        Text("Restore internet")
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    when {
+                        rule == null -> Button(
+                            onClick = onBlock,
+                            enabled = !busy && targetIp != null,
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            BusyIcon(state.busyAction == "ipBlock", Icons.Rounded.Block)
+                            Text("Block internet only")
+                        }
+                        listedInactive -> {
+                            Button(
+                                onClick = onBlock,
+                                enabled = !busy && targetIp != null,
+                                shape = RoundedCornerShape(16.dp),
+                            ) {
+                                BusyIcon(state.busyAction == "ipBlock", Icons.Rounded.Block)
+                                Text("Activate block")
+                            }
+                            OutlinedButton(
+                                onClick = onUnblock,
+                                enabled = !busy,
+                                shape = RoundedCornerShape(16.dp),
+                            ) {
+                                BusyIcon(state.busyAction == "ipUnblock", Icons.Rounded.CheckCircle)
+                                Text("Remove rule")
+                            }
+                        }
+                        else -> OutlinedButton(
+                            onClick = onUnblock,
+                            enabled = !busy,
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            BusyIcon(state.busyAction == "ipUnblock", Icons.Rounded.CheckCircle)
+                            Text("Restore internet")
+                        }
                     }
                 }
             }

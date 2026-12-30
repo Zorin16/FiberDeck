@@ -3,7 +3,12 @@ package app.fiberdeck.ui
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.fiberdeck.BuildConfig
+import app.fiberdeck.data.ActionLogEntry
+import app.fiberdeck.data.ActionLogLogic
+import app.fiberdeck.data.ActionLogStore
 import app.fiberdeck.data.AppLock
+import app.fiberdeck.data.LogFeature
 import app.fiberdeck.data.AppSchedule
 import app.fiberdeck.data.CredentialStore
 import app.fiberdeck.data.OtaCheckResult
@@ -143,6 +148,7 @@ data class UiState(
     val error: String? = null,
     val loginDiagnostics: String? = null,
     val fullDiagnostics: String? = null,
+    val actionLog: List<ActionLogEntry> = emptyList(),
     val host: String = Gateway.DEFAULT_HOST,
     val username: String = "telecomadmin",
     val hasSavedProfile: Boolean = false,
@@ -198,6 +204,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
     private val usageStore = UsageStore(app)
     private val widgetStore = WidgetSnapshotStore(app)
     private val otaUpdater = OtaUpdater(app)
+    private val actionLogStore = ActionLogStore(app)
     private val speedEngine = SpeedTestEngine()
     private val pingEngine = PingEngine()
     private var rebootJob: kotlinx.coroutines.Job? = null
@@ -240,6 +247,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 // Cold start with app lock on starts locked.
                 locked = settingsStore.appLockEnabled,
                 usageSamples = usageStore.samples(),
+                actionLog = actionLogStore.entries(),
             )
         }
         // Keep the opt-in jobs in sync with their stored settings.
@@ -293,7 +301,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(
                         connecting = false,
-                        fullDiagnostics = newClient.fullDiagnostics(),
+                        fullDiagnostics = currentReport(),
                         screen = UiState.Screen.MAIN,
                         snapshot = snapshot,
                         host = profile.host,
@@ -308,10 +316,22 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                         loginPasswordUnverified = false,
                     )
                 }
+                logAction(
+                    LogFeature.LOGIN, true, "connect",
+                    "login + dashboard snapshot ok",
+                )
+                logAction(
+                    LogFeature.DASHBOARD, true, "load",
+                    "dashboard snapshot loaded",
+                )
                 saveWidgetSnapshot(snapshot)
                 recordCountersOnce()
                 loadControlState(light = true)
             } catch (e: RouterException) {
+                logAction(
+                    LogFeature.LOGIN, false, "connect",
+                    friendlyError(e, automatic),
+                )
                 newClient.close()
                 _state.update {
                     it.copy(
@@ -344,7 +364,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 val newMacs = recordHistory(snapshot)
                 _state.update { state ->
                     state.copy(
-                        fullDiagnostics = current.fullDiagnostics(),
+                        fullDiagnostics = currentReport(),
                         refreshing = false,
                         snapshot = snapshot,
                         error = null,
@@ -356,10 +376,18 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                         } ?: state.selectedDevice,
                     )
                 }
+                logAction(
+                    LogFeature.DASHBOARD, true, "refresh",
+                    "dashboard refresh ok",
+                )
                 saveWidgetSnapshot(snapshot)
                 recordCountersOnce()
                 loadControlState(light = true)
             } catch (e: RouterException) {
+                logAction(
+                    LogFeature.DASHBOARD, false, "refresh",
+                    friendlyError(e, automatic = false),
+                )
                 _state.update {
                     it.copy(
                         refreshing = false,
@@ -478,8 +506,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Keeps the copyable diagnostics current after every tab load. */
     private fun refreshDiagnostics() {
-        val current = client ?: return
-        _state.update { it.copy(fullDiagnostics = current.fullDiagnostics()) }
+        _state.update { it.copy(fullDiagnostics = currentReport()) }
     }
 
     /** Probes every feature family, then refreshes the report. */
@@ -559,6 +586,15 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun featureForAction(actionKey: String): LogFeature = when {
+        actionKey.startsWith("mac") || actionKey.startsWith("ip") ||
+            actionKey.startsWith("reservation") -> LogFeature.DEVICE_BLOCK
+        actionKey.startsWith("ssid") || actionKey == "radio" ||
+            actionKey == "channel" || actionKey == "wifiAdvanced" ||
+            actionKey == "parental" -> LogFeature.WIFI
+        else -> LogFeature.DASHBOARD
+    }
+
     private fun runWriteAction(
         actionKey: String,
         reload: () -> Unit = { loadControlState() },
@@ -577,6 +613,17 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val result = action(current)
+                logAction(
+                    featureForAction(actionKey),
+                    when (result) {
+                        is WriteResult.Confirmed -> true
+                        is WriteResult.SentButUnconfirmed -> null
+                        is WriteResult.Unavailable -> false
+                        is WriteResult.Failed -> false
+                    },
+                    actionKey,
+                    result.message,
+                )
                 showMessage(
                     when (result) {
                         is WriteResult.Confirmed -> ActionMessageKind.CONFIRMED
@@ -587,8 +634,16 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                     result.message,
                 )
             } catch (e: RouterException) {
+                logAction(
+                    featureForAction(actionKey), false, actionKey,
+                    friendlyError(e, automatic = false),
+                )
                 showMessage(ActionMessageKind.FAILED, friendlyError(e, automatic = false))
             } catch (e: Exception) {
+                logAction(
+                    featureForAction(actionKey), false, actionKey,
+                    "Unexpected error: ${e.message ?: e.javaClass.simpleName}",
+                )
                 showMessage(
                     ActionMessageKind.FAILED,
                     "Unexpected error: ${e.message ?: e.javaClass.simpleName}",
@@ -626,6 +681,34 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(actionMessage = ActionMessage(++messageCounter, kind, text))
         }
     }
+
+    /**
+     * Persistent redacted action log (v1.7.0): every feature action
+     * lands here so one share-sheet report replaces copy-pasting.
+     */
+    private fun logAction(
+        feature: LogFeature,
+        ok: Boolean?,
+        stage: String,
+        detail: String,
+    ) {
+        val entries = actionLogStore.record(feature, ok, stage, detail)
+        _state.update { it.copy(actionLog = entries) }
+        refreshDiagnostics()
+    }
+
+    fun clearActionLog() {
+        actionLogStore.clear()
+        _state.update { it.copy(actionLog = emptyList()) }
+        refreshDiagnostics()
+    }
+
+    /** Full redacted report: health + diagnostics + action log. */
+    fun currentReport(): String = ActionLogLogic.report(
+        appVersion = BuildConfig.VERSION_NAME,
+        diagnostics = client?.fullDiagnostics(),
+        entries = _state.value.actionLog,
+    )
 
     // ---- Batch 2: new-device alerts -------------------------------------------
 
@@ -670,9 +753,14 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val wifi = current.loadWifiState()
+                logAction(LogFeature.WIFI, true, "load", "Wi-Fi state loaded")
                 _state.update { it.copy(wifiLoading = false, wifiState = wifi) }
                 refreshDiagnostics()
             } catch (e: RouterException) {
+                logAction(
+                    LogFeature.WIFI, false, "load",
+                    friendlyError(e, automatic = false),
+                )
                 _state.update { it.copy(wifiLoading = false) }
                 if (!quiet) {
                     showMessage(ActionMessageKind.FAILED, friendlyError(e, automatic = false))
@@ -782,13 +870,19 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 when (val result = current.rebootRouter()) {
-                    is RebootResult.Unavailable -> showMessage(
-                        ActionMessageKind.UNAVAILABLE, result.reason,
-                    )
-                    is RebootResult.Failed -> showMessage(
-                        ActionMessageKind.FAILED, result.reason,
-                    )
+                    is RebootResult.Unavailable -> {
+                        logAction(LogFeature.REBOOT, false, "send", result.reason)
+                        showMessage(ActionMessageKind.UNAVAILABLE, result.reason)
+                    }
+                    is RebootResult.Failed -> {
+                        logAction(LogFeature.REBOOT, false, "send", result.reason)
+                        showMessage(ActionMessageKind.FAILED, result.reason)
+                    }
                     is RebootResult.Sent -> {
+                        logAction(
+                            LogFeature.REBOOT, null, "send",
+                            "reboot sent, waiting for panel return",
+                        )
                         _state.update {
                             it.copy(
                                 rebootPhase = RebootPhase.WAITING,
@@ -1160,6 +1254,13 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val result = current.probeTrafficCounters()
+                logAction(
+                    LogFeature.TRAFFIC,
+                    result.counters.isNotEmpty(),
+                    "probe",
+                    "counters=${result.counters.size} " +
+                        "checkedPages=${result.checkedPages.size}",
+                )
                 applyCounterResult(result, polling = trafficJob?.isActive == true)
             } catch (e: RouterException) {
                 applyTrafficError(e)
@@ -1511,6 +1612,18 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             val result = otaUpdater.check()
+            logAction(
+                LogFeature.OTA,
+                result !is OtaCheckResult.Failed,
+                if (manual) "check-manual" else "check-auto",
+                when (result) {
+                    is OtaCheckResult.UpToDate ->
+                        "up to date (${result.latestVersion})"
+                    is OtaCheckResult.UpdateAvailable ->
+                        "update available (${result.latestVersion})"
+                    is OtaCheckResult.Failed -> result.reason
+                },
+            )
             settingsStore.lastOtaCheckMillis = System.currentTimeMillis()
             _state.update {
                 it.copy(ota = it.ota.copy(checking = false, result = result))
@@ -1541,6 +1654,10 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     }
                 }
+                logAction(
+                    LogFeature.OTA, true, "download",
+                    "update ${update.latestVersion} downloaded",
+                )
                 downloadedApk = apk
                 _state.update {
                     it.copy(

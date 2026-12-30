@@ -310,4 +310,56 @@ class DeviceControlParseTest {
         assertTrue(state.isListed("aa:bb:cc:dd:ee:ff"))
         assertFalse(state.isListed("00:11:22:33:44:55"))
     }
+
+    @Test
+    fun `effective block requires listed plus on plus blacklist`() {
+        val entry = MacFilterEntry(
+            domain = "InternetGatewayDevice.X_HW_Security.MacFilter.1",
+            macAddress = "AA:BB:CC:DD:EE:FF",
+            ssidIndex = null,
+            fields = emptyMap(),
+        )
+        val listedOff = MacFilterState(
+            pagePath = "/html/security/macfilter.asp",
+            enabled = false,
+            mode = FilterMode.BLACKLIST,
+            entries = listOf(entry),
+            configDomain = null,
+        )
+        // v1.6.0 screenshot state: listed, filter off, device online.
+        assertTrue(listedOff.isListed("AA:BB:CC:DD:EE:FF"))
+        assertFalse(listedOff.isEffectivelyBlocked("AA:BB:CC:DD:EE:FF"))
+        assertTrue(listedOff.isListedButInactive("AA:BB:CC:DD:EE:FF"))
+
+        val effective = listedOff.copy(enabled = true)
+        assertTrue(effective.isEffectivelyBlocked("AA:BB:CC:DD:EE:FF"))
+        assertFalse(effective.isListedButInactive("AA:BB:CC:DD:EE:FF"))
+
+        val whitelist = effective.copy(mode = FilterMode.WHITELIST)
+        assertFalse(whitelist.isEffectivelyBlocked("AA:BB:CC:DD:EE:FF"))
+        assertTrue(whitelist.isListedButInactive("AA:BB:CC:DD:EE:FF"))
+
+        val rule = IpFilterRule(
+            domain = "InternetGatewayDevice.X_HW_Security.IpFilterIn.1",
+            lanStartIp = "192.168.100.55",
+            lanEndIp = "192.168.100.55",
+            protocol = "ALL",
+            enabled = null,
+            fields = emptyMap(),
+        )
+        val ipOff = IpFilterState(
+            pagePath = "/html/security/ipincoming.asp",
+            outgoing = false,
+            enabled = false,
+            mode = FilterMode.BLACKLIST,
+            rules = listOf(rule),
+            configDomain = null,
+        )
+        assertFalse(ipOff.isEffectivelyBlocked("192.168.100.55"))
+        assertTrue(ipOff.isListedButInactive("192.168.100.55"))
+        assertTrue(
+            ipOff.copy(enabled = true)
+                .isEffectivelyBlocked("192.168.100.55"),
+        )
+    }
 }

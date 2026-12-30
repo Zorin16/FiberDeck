@@ -116,7 +116,7 @@ fun WifiScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item(key = "banner") {
-            ActionMessageBanner(state.actionMessage, onDismissMessage)
+            ActionMessageBanner(state.actionMessage, onDismissMessage, state.fullDiagnostics)
         }
         item(key = "header") {
             Row(

@@ -59,7 +59,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.fiberdeck.BuildConfig
+import app.fiberdeck.data.ActionLogLogic
 import app.fiberdeck.data.AppLock
+import app.fiberdeck.data.FeatureHealth
 import app.fiberdeck.data.OtaCheckResult
 import app.fiberdeck.data.OtaConfig
 import app.fiberdeck.data.ThemeMode
@@ -90,6 +92,7 @@ fun SettingsScreen(
     onInstallUpdate: () -> Unit,
     onDismissMessage: () -> Unit = {},
     onPrepareDiagnostics: () -> Unit = {},
+    onClearActionLog: () -> Unit = {},
 ) {
     Scaffold(
         topBar = {
@@ -114,7 +117,10 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             item(key = "banner") {
-                ActionMessageBanner(state.actionMessage, onDismissMessage)
+                ActionMessageBanner(
+                        state.actionMessage, onDismissMessage,
+                        reportText = state.fullDiagnostics,
+                    )
             }
             item(key = "appearance") {
                 SectionCard("Appearance") {
@@ -183,6 +189,13 @@ fun SettingsScreen(
                     )
                 }
             }
+            item(key = "diagnostics") {
+                DiagnosticsCard(
+                    state = state,
+                    onPrepareDiagnostics = onPrepareDiagnostics,
+                    onClearActionLog = onClearActionLog,
+                )
+            }
             item(key = "about") {
                 SectionCard("About FiberDeck") {
                     InfoRow("Version", BuildConfig.VERSION_NAME)
@@ -194,37 +207,6 @@ fun SettingsScreen(
                     InfoRow("Gateway", state.host)
                     InfoRow("Updates from", "github.com/${OtaConfig.GITHUB_REPO}")
                     InfoRow("Made by", "Zayn Stark")
-                    val clipboard = LocalClipboardManager.current
-                    var diagCopied by remember { mutableStateOf(false) }
-                    OutlinedButton(
-                        onClick = {
-                            // Explicit copy only: probing unknown
-                            // families never runs on Settings open.
-                            onPrepareDiagnostics()
-                            state.fullDiagnostics?.let {
-                                clipboard.setText(AnnotatedString(it))
-                                diagCopied = true
-                            }
-                        },
-                        enabled = state.fullDiagnostics != null,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            if (diagCopied) {
-                                "Full diagnostics copied — paste them in chat"
-                            } else {
-                                "Copy full diagnostics (login + every feature)"
-                            },
-                        )
-                    }
-                    Text(
-                        "One redacted report: login scheme plus every " +
-                            "feature page probe shape. No passwords, " +
-                            "cookies or hashes. Open each tab once " +
-                            "first so every feature is included.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "FiberDeck talks to the router's own web panel " +
@@ -588,6 +570,153 @@ private fun UpdatesCard(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text("Install")
+                }
+            }
+        }
+    }
+}
+
+
+/**
+ * Diagnostics (v1.7.0): per-feature health from the persistent
+ * redacted action log, log viewer, one-tap share-sheet report.
+ * No server/token — the user picks where the report goes.
+ */
+@Composable
+private fun DiagnosticsCard(
+    state: UiState,
+    onPrepareDiagnostics: () -> Unit,
+    onClearActionLog: () -> Unit,
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+    var showLog by remember { mutableStateOf(false) }
+    SectionCard("Diagnostics") {
+        Text(
+            "FiberDeck keeps a redacted log of every feature action " +
+                "on this phone. If something fails, send one report " +
+                "instead of copy-pasting: it carries feature health, " +
+                "page recipes and the action log — never passwords, " +
+                "cookies, tokens, MAC/IP addresses or Wi-Fi names.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(12.dp))
+        for (row in ActionLogLogic.health(state.actionLog)) {
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val (label, color) = when (row.health) {
+                    FeatureHealth.WORKING ->
+                        "Working" to MaterialTheme.colorScheme.primary
+                    FeatureHealth.FAILING ->
+                        "Failing" to MaterialTheme.colorScheme.error
+                    FeatureHealth.NOT_TESTED ->
+                        "Not tested" to
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                AnimatedContent(
+                    targetState = label,
+                    transitionSpec = {
+                        fadeIn(tween(250)) togetherWith fadeOut(tween(150))
+                    },
+                    label = "health-${row.feature.name}",
+                ) { text ->
+                    Text(
+                        text,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = color,
+                        modifier = Modifier.width(92.dp),
+                    )
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        row.feature.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    row.last?.let { last ->
+                        Text(
+                            "Last: ${last.stage} — ${last.detail.take(90)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Button(
+            onClick = {
+                onPrepareDiagnostics()
+                state.fullDiagnostics?.let { ShareReport.send(context, it) }
+            },
+            enabled = state.fullDiagnostics != null,
+            modifier = Modifier.fillMaxWidth(),
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+        ) {
+            Text("Send report to Muse")
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = {
+                    onPrepareDiagnostics()
+                    state.fullDiagnostics?.let {
+                        clipboard.setText(AnnotatedString(it))
+                        copied = true
+                    }
+                },
+                enabled = state.fullDiagnostics != null,
+            ) {
+                Text(if (copied) "Copied" else "Copy report")
+            }
+            OutlinedButton(onClick = { showLog = !showLog }) {
+                Text(
+                    if (showLog) {
+                        "Hide log (${state.actionLog.size})"
+                    } else {
+                        "View log (${state.actionLog.size})"
+                    },
+                )
+            }
+            if (state.actionLog.isNotEmpty()) {
+                OutlinedButton(onClick = onClearActionLog) {
+                    Text("Clear")
+                }
+            }
+        }
+        AnimatedVisibility(
+            visible = showLog,
+            enter = fadeIn(tween(300)) + expandVertically(tween(300)),
+            exit = fadeOut(tween(200)) + shrinkVertically(tween(200)),
+        ) {
+            Column(Modifier.padding(top = 10.dp)) {
+                if (state.actionLog.isEmpty()) {
+                    Text(
+                        "Log is empty. Connect and use a feature; " +
+                            "results land here automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    state.actionLog.takeLast(50).reversed().forEach { entry ->
+                        Text(
+                            entry.line(),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = androidx.compose.ui.text.font
+                                .FontFamily.Monospace,
+                            color = if (entry.ok == false) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(vertical = 2.dp),
+                        )
+                    }
                 }
             }
         }

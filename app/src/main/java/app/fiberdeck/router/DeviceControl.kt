@@ -33,6 +33,17 @@ data class MacFilterState(
         enabled != false && mode != FilterMode.WHITELIST &&
             entries.any { PanelWrite.macEquals(it.macAddress, mac) }
 
+    /**
+     * Effective block (v1.7.0 toggle semantics): listed AND filter
+     * confirmed on AND blacklist confirmed. Listed-but-off is NOT
+     * blocked — the toggle stays OFF with an Activate action.
+     */
+    fun isEffectivelyBlocked(mac: String): Boolean =
+        isListed(mac) && enabled == true && mode == FilterMode.BLACKLIST
+
+    fun isListedButInactive(mac: String): Boolean =
+        isListed(mac) && !isEffectivelyBlocked(mac)
+
     fun entryFor(mac: String): MacFilterEntry? =
         entries.firstOrNull { PanelWrite.macEquals(it.macAddress, mac) }
 
@@ -77,6 +88,13 @@ data class IpFilterState(
             ?: rules.firstOrNull { it.coversIp(ip) && it.enabled != false }
 
     fun isBlocked(ip: String): Boolean = enabled != false && ruleForIp(ip) != null
+
+    /** Effective block: rule present AND filter confirmed on. */
+    fun isEffectivelyBlocked(ip: String): Boolean =
+        ruleForIp(ip) != null && enabled == true
+
+    fun isListedButInactive(ip: String): Boolean =
+        ruleForIp(ip) != null && !isEffectivelyBlocked(ip)
 }
 
 data class DhcpReservation(
@@ -159,6 +177,19 @@ object DeviceControlParse {
      * whitelist could disconnect every device.
      */
     fun modeFromPage(page: PanelPage, configRow: PanelRow?): FilterMode {
+        // Rendered select state is the page's own current value.
+        val controls = PanelRecipe.parseControls(page.html)
+        PanelRecipe.controlFor(controls, "FilterMode", "Policy", "Mode", "Right")
+            ?.let { control ->
+                parseMode(control.selectedLabel)
+                    .takeIf { it != FilterMode.UNKNOWN }?.let { return it }
+                control.currentValue?.let { value ->
+                    page.selectOptions.entries
+                        .firstOrNull { it.value == value }
+                        ?.let { parseMode(it.key) }
+                        ?.takeIf { it != FilterMode.UNKNOWN }?.let { return it }
+                }
+            }
         configRow?.fields?.entries
             ?.firstOrNull { it.key.contains("mode", true) || it.key.contains("right", true) }
             ?.let { parseMode(it.value).takeIf { m -> m != FilterMode.UNKNOWN }?.let { m -> return m } }
@@ -210,9 +241,26 @@ object DeviceControlParse {
                 fieldParts.any { name.contains(it, ignoreCase = true) }
             }
             ?.let { parseBool(it.value)?.let { v -> return v } }
+        // Rendered checkbox/select state beats JS defaults.
+        val controls = PanelRecipe.parseControls(page.html)
+        PanelRecipe.controlFor(controls, *fieldParts)?.let { control ->
+            when {
+                control.type.equals("checkbox", true) -> return control.checked
+                control.options.isNotEmpty() ->
+                    parseBool(control.currentValue)?.let { return it }
+            }
+        }
         for (part in fieldParts) {
-            Regex("""(?i)${Regex.escape(part)}\w*\s*=\s*["']?([01])\b""")
-                .find(page.html)?.let { return it.groupValues[1] == "1" }
+            // Last assignment wins: pages declare a default first, then
+            // the server value. Generic "Enable" only as a whole name,
+            // so unrelated *Enable vars cannot fake the filter state.
+            val pattern = if (part.equals("Enable", true)) {
+                Regex("""(?i)(?<![\w.])Enable\s*=\s*["']?([01])\b""")
+            } else {
+                Regex("""(?i)${Regex.escape(part)}\w*\s*=\s*["']?([01])\b""")
+            }
+            pattern.findAll(page.html).lastOrNull()
+                ?.let { return it.groupValues[1] == "1" }
         }
         // Enable checkbox rendered server-side with/without `checked`.
         Regex("""(?is)<input\b[^>]*\btype\s*=\s*["']checkbox["'][^>]*>""")

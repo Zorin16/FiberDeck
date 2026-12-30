@@ -1086,6 +1086,19 @@ class RouterClient(
         writeLog += line
         while (writeLog.size > 60) writeLog.removeAt(0)
     }
+
+    /**
+     * Redacted submit-recipe summaries for the filter pages (v1.7.0):
+     * function names, cgi targets, field/control names, enum values.
+     * Latest summary per label wins.
+     */
+    internal val recipeLog = mutableListOf<String>()
+
+    internal fun recordRecipe(label: String, page: PanelPage) {
+        recipeLog.removeAll { it.startsWith("recipe $label ") }
+        recipeLog += PanelRecipe.summaryLines(label, page)
+        while (recipeLog.size > 80) recipeLog.removeAt(0)
+    }
     internal var lastLoginDiagnostics: String? = null
 
     internal fun recordProbe(feature: String, path: String, body: String?, code: Int?) {
@@ -1185,6 +1198,12 @@ class RouterClient(
         } else {
             writeLog.forEach { appendLine(it) }
         }
+        appendLine("--- page submit recipes (macfilter/ipincoming) ---")
+        if (recipeLog.isEmpty()) {
+            appendLine("none yet (open a device first)")
+        } else {
+            recipeLog.forEach { appendLine(it) }
+        }
         appendLine("--- menu discovery ---")
         if (menuTreeLog.isEmpty()) {
             appendLine("none yet")
@@ -1229,6 +1248,9 @@ class RouterClient(
         fun recordWriteResult(note: String) =
             this@RouterClient.recordWrite("write $note")
 
+        fun recordRecipeSummary(label: String, page: PanelPage) =
+            this@RouterClient.recordRecipe(label, page)
+
         fun fetchPage(path: String): PanelPage? {
             val response = fetch(path)
             recordProbe("page", path, response.body, response.code)
@@ -1264,6 +1286,8 @@ class RouterClient(
             yFields: List<Pair<String, String>> = emptyList(),
             actionPathOverride: String? = null,
             includeRequestFile: Boolean = true,
+            tokenField: String = "X_HW_Token",
+            rawAction: String? = null,
         ): PostOutcome {
             val fieldNames = (fields.map { "x." + it.first } +
                 yFields.map { "y." + it.first }).joinToString(",")
@@ -1283,6 +1307,8 @@ class RouterClient(
                 yFields = yFields,
                 actionPathOverride = actionPathOverride,
                 includeRequestFile = includeRequestFile,
+                tokenField = tokenField,
+                rawAction = rawAction,
             )
             val response = try {
                 http.request(

@@ -355,7 +355,27 @@ object PanelWrite {
         yFields: List<Pair<String, String>> = emptyList(),
         actionPathOverride: String? = null,
         includeRequestFile: Boolean = true,
+        /** Token body field from the page recipe (default X_HW_Token). */
+        tokenField: String = "X_HW_Token",
+        /**
+         * Verbatim action (path+query) resolved from the page's own
+         * submit recipe; overrides base/query construction entirely.
+         */
+        rawAction: String? = null,
     ): WriteRequest {
+        val bodyFields = fields.map { (k, v) -> "x.$k" to v } +
+            yFields.map { (k, v) -> "y.$k" to v } +
+            ("x.$tokenField" to token)
+        if (rawAction != null) {
+            val path = when {
+                rawAction.startsWith("/") -> rawAction
+                rawAction.startsWith("http", true) ->
+                    rawAction.substringAfter("://").substringAfter('/', "/")
+                        .let { if (it.startsWith("/")) it else "/$it" }
+                else -> "${pageDirectory(pagePath)}/$rawAction"
+            }
+            return WriteRequest(path = path, body = formEncode(bodyFields))
+        }
         val cgi = when (kind) {
             CgiKind.ADD -> "add.cgi"
             CgiKind.SET -> "set.cgi"
@@ -369,9 +389,6 @@ object PanelWrite {
             query.append("&RequestFile=")
                 .append(URLEncoder.encode(pagePath.removePrefix("/"), "UTF-8"))
         }
-        val bodyFields = fields.map { (k, v) -> "x.$k" to v } +
-            yFields.map { (k, v) -> "y.$k" to v } +
-            ("x.X_HW_Token" to token)
         return WriteRequest(path = base + query, body = formEncode(bodyFields))
     }
 

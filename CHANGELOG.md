@@ -4,6 +4,34 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.7.0] — 2026-12-30
+
+MAC block effective-state fix plus automatic diagnostics. Device
+evidence (v1.6.0): desktop listed in the MAC filter but filter off,
+device still online, toggle ON, unblock reverted with no explanation.
+Root cause class: guessed enable/delete writes were not the page's
+own submits, and one page token was reused across writes. v1.7.0
+parses each filter page's submit recipe at runtime (webSubmitForm
+setAction/addParameter, form controls, SSID select, enable/policy
+fields, token field — same proven approach as the cookie-tid login),
+confidence-gates every write (ambiguous recipe = nothing sent, exact
+missing pieces shown), refetches the page for a fresh token before
+each write, and sequences block as add-entry then enable+blacklist
+with read-back after each stage; unblock uses the page delete recipe
+with the entry domain. Toggle semantics are now effective-state
+only: ON only when listed + filter on + blacklist (IP: rule + filter
+on); listed-but-off shows toggle OFF with Activate block primary and
+Remove entry/rule secondary. Failed writes name the exact stage.
+Also: persistent redacted action log (login, dashboard, block,
+Wi-Fi, traffic, reboot, OTA; capped, no password/cookie/token/MAC/
+IP/SSID/serial), Settings → Diagnostics with per-feature health
+(working/failing/not tested), log viewer, Copy report and one-tap
+Send to Muse via the Android share sheet (text + .txt file; no
+server/token), inline Send report after any failed action, and
+macfilter/ipincoming recipe summaries in diagnostics. Unconfirmed
+until retest on the desktop device; activating MAC block will
+disconnect that device from Wi-Fi.
+
 ## [1.6.0] — 2026-12-30
 
 Device block controls showed but did not work, and there was no way

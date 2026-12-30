@@ -181,6 +181,8 @@ suspend fun RouterClient.loadDeviceControlState(
     withPanelSession { session ->
         val macFound = session.findMacFilterPage()
         val ipFound = session.findIpFilterPage()
+        macFound.page?.let { session.recordRecipePage("macfilter", it) }
+        ipFound.page?.let { session.recordRecipePage("ipincoming", it) }
         val dhcpFound = if (light &&
             session.identifiedPages["DHCP static IP"] == null
         ) {
@@ -241,6 +243,157 @@ internal fun unconfirmedAfterPost(
     },
 )
 
+// ---- page-recipe write executor (v1.7.0) -------------------------------------
+//
+// Writes are built from the page's own submit recipe (PanelRecipe),
+// never guessed: action template + addParameter fields parsed from the
+// page JS, confidence-gated before anything is sent. Each write
+// refetches the page first — the hidden write token can rotate per
+// page load, so reusing one token for add+enable (pre-v1.7.0) could
+// silently neuter the second write.
+
+internal sealed interface RecipeOutcome {
+    /** Gate held: nothing was sent; [reason] names the missing pieces. */
+    data class Gate(val reason: String) : RecipeOutcome
+
+    data class Posted(
+        val outcome: RouterClient.PostOutcome,
+        val recipe: SubmitRecipe,
+    ) : RecipeOutcome
+}
+
+internal fun RouterClient.PanelSession.recordRecipePage(
+    label: String,
+    page: PanelPage,
+) = recordRecipeSummary(label, page)
+
+/**
+ * Executes one recipe-proven write at [stage]. [desired] maps a field
+ * name to the value FiberDeck wants; other recipe parameters fall
+ * back to the page control's current value or the JS literal, exactly
+ * as the browser would submit them. [requiredFieldParts] must be
+ * present among recipe fields or the gate holds.
+ */
+internal fun RouterClient.PanelSession.executeRecipeWrite(
+    label: String,
+    pagePath: String,
+    stage: String,
+    kind: CgiKind,
+    recipeParts: Array<String>,
+    vars: Map<String, String> = emptyMap(),
+    requiredFieldParts: Array<String> = emptyArray(),
+    desired: (String) -> String? = { null },
+): RecipeOutcome {
+    val page = try {
+        fetchPage(pagePath)
+    } catch (_: RouterException.SessionExpired) {
+        null
+    } ?: return RecipeOutcome.Gate(
+        "Stage $stage: the $label page could not be reloaded before " +
+            "the write (session may have expired), so nothing was sent. " +
+            "Refresh and try once more.",
+    )
+    recordRecipePage(label, page)
+    val recipes = PanelRecipe.parseSubmitRecipes(page.html)
+    val recipe = PanelRecipe.recipeFor(recipes, kind, *recipeParts)
+        ?: return RecipeOutcome.Gate(
+            "Stage $stage: FiberDeck could not prove the $label " +
+                "${kind.name.lowercase()} submit from the page's own " +
+                "JavaScript, so nothing was sent. Send the diagnostics " +
+                "report (Settings → Diagnostics → Send to Muse) so the " +
+                "page recipe can be read exactly.",
+        )
+    val missing = recipe.missingPieces(
+        requireParameters = kind != CgiKind.DEL,
+    ).toMutableList()
+    // Any one of the required field spellings proves the field.
+    if (requiredFieldParts.isNotEmpty() &&
+        requiredFieldParts.none { recipe.hasField(it) }
+    ) {
+        missing += "${requiredFieldParts.joinToString("/")} field"
+    }
+    val rawAction = recipe.resolveAction(vars)
+    if (rawAction == null) {
+        missing += "action variables ${recipe.placeholders.joinToString("/")}"
+    }
+    if (missing.isNotEmpty() || rawAction == null) {
+        return RecipeOutcome.Gate(
+            "Stage $stage: the $label page recipe is incomplete " +
+                "(missing: ${missing.distinct().joinToString(", ")}), so " +
+                "nothing was sent. Send the diagnostics report " +
+                "(Settings → Diagnostics → Send to Muse).",
+        )
+    }
+    val controls = PanelRecipe.parseControls(page.html)
+    val xFields = mutableListOf<Pair<String, String>>()
+    val yFields = mutableListOf<Pair<String, String>>()
+    var tokenField = "X_HW_Token"
+    for (param in recipe.parameters) {
+        if (param.isToken) {
+            tokenField = param.field
+            continue
+        }
+        val value = desired(param.field)
+            ?: param.controlId?.let { id ->
+                controls.firstOrNull {
+                    it.key.equals(id, ignoreCase = true)
+                }?.currentValue
+            }
+            ?: param.literalValue
+            ?: continue
+        if (param.prefix.equals("y", true)) {
+            yFields += param.field to value
+        } else {
+            xFields += param.field to value
+        }
+    }
+    recordWriteResult(
+        "$label $stage recipe fn=${recipe.functionName} kind=$kind " +
+            "fields=[${(xFields + yFields).joinToString(",") { it.first }}]",
+    )
+    val outcome = postWrite(
+        page = page,
+        kind = kind,
+        xPath = recipe.xPathTemplate.orEmpty(),
+        fields = xFields,
+        yFields = yFields,
+        tokenField = tokenField,
+        rawAction = rawAction,
+    )
+    return RecipeOutcome.Posted(outcome, recipe)
+}
+
+/** Exact stage failure from a posted write, or null when it posted OK. */
+internal fun stageFailure(
+    stage: String,
+    outcome: RouterClient.PostOutcome,
+): WriteResult? = when {
+    outcome.tokenMissing -> WriteResult.Unavailable(
+        "Stage $stage: the router did not provide a write token, so " +
+            "nothing was sent.",
+    )
+    outcome.code == 403 -> WriteResult.Failed(
+        "Stage $stage: the router rejected the write (HTTP 403 — " +
+            "token or session). Nothing was confirmed changed.",
+    )
+    outcome.ioError -> WriteResult.Failed(
+        "Stage $stage: the connection dropped while sending. Refresh " +
+            "and check the current state before trying again.",
+    )
+    outcome.sessionExpired -> WriteResult.Failed(
+        "Stage $stage: the router session expired during the write. " +
+            "Refresh and check the current state before trying again.",
+    )
+    else -> null
+}
+
+/** Blacklist option value from the page's own select/controls. */
+internal fun blacklistValue(page: PanelPage): String? =
+    page.selectOptions["blacklist"]
+        ?: PanelRecipe.parseControls(page.html)
+            .flatMap { it.options }
+            .firstOrNull { it.label.contains("black", true) }?.value
+
 // ---- WLAN MAC filter (block = disconnect from Wi-Fi) ------------------------------
 
 suspend fun RouterClient.setMacBlocked(
@@ -266,151 +419,140 @@ private fun RouterClient.PanelSession.macBlock(
     mac: String,
     ssid: String?,
 ): WriteResult {
-    val existing = state.entryFor(mac)
-
-    // Whitelist mode would allow only listed devices — adding this MAC
-    // would do the opposite of blocking and could kick everything else.
-    val needsModeSwitch = state.mode == FilterMode.WHITELIST
-    val needsEnable = state.enabled == false
-    // Unknown enable/mode: still set them when the page names the
-    // fields — a listed entry with the filter off blocks nothing.
-    val wantEnable = state.enabled != true
-    val wantBlacklist = state.mode != FilterMode.BLACKLIST
-    val configFields = DeviceControlParse.configRow(
-        page, "MacFilter", "MACFilter", "WlanMac", "WLANMac",
-    )?.fields?.keys.orEmpty()
-    val enableField = PanelWrite.identifyField(
-        page, configFields, "MacFilterEnable", "FilterEnable", "Enable",
-    )
-    val modeField = PanelWrite.identifyField(page, configFields, "FilterMode", "Mode")
-    val blacklistValue = page.selectOptions["blacklist"]
-    val configDomain = state.configDomain
-        ?: page.action(CgiKind.SET, "MacFilter")?.xPath
-        ?: page.action(CgiKind.SET, "Security")?.xPath
-
-    if (needsModeSwitch && (modeField == null || blacklistValue == null || configDomain == null)) {
-        return WriteResult.Unavailable(
-            "The WLAN MAC filter is in whitelist mode, where listed devices " +
-                "are the only ones allowed. FiberDeck could not identify how " +
-                "to switch it to blacklist mode safely on this firmware, so " +
-                "nothing was changed. Switch the mode in the router panel " +
-                "(Security → WLAN MAC Filter Configuration) first — note " +
-                "switching mode may clear existing entries.",
+    recordRecipePage("macfilter", page)
+    if (state.isEffectivelyBlocked(mac)) {
+        return WriteResult.Confirmed(
+            "This device is already effectively blocked: listed, " +
+                "filter on, blacklist (read from the router). It " +
+                "should be disconnected from Wi-Fi.",
         )
     }
-    if (needsEnable && (enableField == null || configDomain == null)) {
+    // Whitelist mode would allow only listed devices — activating
+    // without a proven mode switch could kick everything else.
+    val blacklist = blacklistValue(page)
+    if (state.mode == FilterMode.WHITELIST && blacklist == null) {
         return WriteResult.Unavailable(
-            "The WLAN MAC filter is currently off and FiberDeck could not " +
-                "identify its on/off switch on this firmware, so adding an " +
-                "entry would not block anything. Turn it on in the router " +
-                "panel (Security → WLAN MAC Filter Configuration) first.",
+            "Stage set-blacklist: the WLAN MAC filter is in whitelist " +
+                "mode and the page does not expose a blacklist option " +
+                "FiberDeck can prove, so nothing was changed. Switch " +
+                "the mode in the router panel first — note switching " +
+                "mode may clear existing entries.",
         )
     }
 
-    var postOutcome: RouterClient.PostOutcome? = null
-    if (existing == null) {
-        val entrySignatureFields = page.rows
-            .filter { it.macField() != null }
-            .flatMap { it.fields.keys }
-            .toSet()
-        val macField = PanelWrite.identifyField(page, entrySignatureFields, "mac")
-            ?: return WriteResult.Unavailable(
-                "The WLAN MAC filter page was found, but FiberDeck could not " +
-                    "identify which field holds the MAC address in its form, " +
-                    "so it will not guess a write.",
-            )
-        val collection = page.action(CgiKind.ADD, "MacFilter")?.xPath
-            ?: page.action(CgiKind.ADD, "WLAN")?.xPath
-            ?: page.action(CgiKind.ADD, "Filter")?.xPath
-            ?: state.entries.firstNotNullOfOrNull { it.domain?.let(PanelWrite::parentPath) }
-            ?: return WriteResult.Unavailable(
-                "The WLAN MAC filter page was found, but FiberDeck could not " +
-                    "identify where new entries are added on this firmware, " +
-                    "so it will not guess a write.",
-            )
-        val fields = mutableListOf(macField to mac)
-        PanelWrite.identifyField(page, entrySignatureFields, "ssid")?.let { ssidField ->
-            fields.add(ssidField to ssidIndexValue(state, ssid))
+    // Stage 1: add the entry if absent, via the page's own recipe.
+    if (state.entryFor(mac) == null) {
+        val ssidValue = ssidIndexValue(state, ssid)
+        when (val result = executeRecipeWrite(
+            label = "macfilter",
+            pagePath = page.path,
+            stage = "add-entry",
+            kind = CgiKind.ADD,
+            recipeParts = arrayOf("MacFilter", "MAC", "Filter"),
+            requiredFieldParts = arrayOf("mac"),
+            desired = { field ->
+                when {
+                    field.contains("mac", true) -> mac
+                    field.contains("ssid", true) -> ssidValue
+                    field.contains("enable", true) -> "1"
+                    else -> null
+                }
+            },
+        )) {
+            is RecipeOutcome.Gate -> return WriteResult.Unavailable(result.reason)
+            is RecipeOutcome.Posted ->
+                stageFailure("add-entry", result.outcome)?.let { return it }
         }
-        entrySignatureFields.firstOrNull { it.contains("enable", true) }?.let {
-            fields.add(it to "1")
-        }
-        postOutcome = postWrite(page, CgiKind.ADD, collection, fields)
-        if (postOutcome.tokenMissing) {
-            return WriteResult.Unavailable(
-                "The router did not provide a write token for the MAC filter " +
-                    "page, so nothing was sent.",
-            )
-        }
-        if (postOutcome.code == 403) {
+        val afterAdd = readBack(page.path)?.let {
+            DeviceControlParse.parseMacFilter(it)
+        } ?: return WriteResult.SentButUnconfirmed(
+            "Stage add-entry was sent, but the page could not be read " +
+                "back. Refresh and check the current state.",
+        )
+        recordWriteResult(
+            "macBlock add-entry read-back: listed=${afterAdd.isListed(mac)} " +
+                "enabled=${afterAdd.enabled} mode=${afterAdd.mode}",
+        )
+        if (!afterAdd.isListed(mac)) {
             return WriteResult.Failed(
-                "The router rejected the MAC filter write (HTTP 403 — token " +
-                    "or session). Nothing was confirmed changed; reconnect " +
-                    "and try once more.",
+                "Stage add-entry: the router did not keep the MAC " +
+                    "filter entry. The device is not blocked. Send " +
+                    "the diagnostics report if this repeats.",
+            )
+        }
+        if (afterAdd.isEffectivelyBlocked(mac)) {
+            return WriteResult.Confirmed(
+                "Blocked and confirmed by read-back: listed, filter " +
+                    "on, blacklist. The device should disconnect " +
+                    "from Wi-Fi (LAN cable would still work).",
             )
         }
     }
 
-    if ((wantEnable && enableField != null) ||
-        (wantBlacklist && modeField != null && blacklistValue != null)
-    ) {
-        val fields = mutableListOf<Pair<String, String>>()
-        if (wantEnable && enableField != null) fields.add(enableField to "1")
-        if (wantBlacklist && modeField != null && blacklistValue != null) {
-            fields.add(modeField to blacklistValue)
-        }
-        val outcome = if (configDomain == null) {
-            RouterClient.PostOutcome(code = -1, tokenMissing = true)
-        } else {
-            postWrite(page, CgiKind.SET, configDomain, fields)
-        }
-        if (outcome.tokenMissing) {
-            return WriteResult.SentButUnconfirmed(
-                "The block entry was sent, but no write token was available " +
-                    "to turn the MAC filter on. Check the filter state in " +
-                    "the router panel.",
-            )
-        }
-        postOutcome = outcome
-    }
-
-    val readBackPage = readBack(page.path)
-        ?: return unconfirmedAfterPost(
-            postOutcome ?: RouterClient.PostOutcome(code = 200),
-            "MAC block",
+    // Stage 2: enable + blacklist via the page's config recipe, on a
+    // freshly fetched page (fresh token). This is the step that
+    // silently failed pre-v1.7.0, leaving a listed-but-off entry.
+    when (val result = executeRecipeWrite(
+        label = "macfilter",
+        pagePath = page.path,
+        stage = "enable-filter",
+        kind = CgiKind.SET,
+        recipeParts = arrayOf("Enable", "Mode", "Policy", "Right", "MacFilter"),
+        desired = { field ->
+            when {
+                field.contains("mode", true) ||
+                    field.contains("policy", true) -> blacklist
+                field.contains("enable", true) ||
+                    field.contains("right", true) -> "1"
+                field.contains("mac", true) -> mac
+                field.contains("ssid", true) -> ssidIndexValue(state, ssid)
+                else -> null
+            }
+        },
+    )) {
+        is RecipeOutcome.Gate -> return WriteResult.Unavailable(
+            result.reason + " The entry stays listed but inactive " +
+                "until the filter is turned on.",
         )
-    val after = DeviceControlParse.parseMacFilter(readBackPage)
-    val entryPresent = after.entryFor(mac) != null
+        is RecipeOutcome.Posted ->
+            stageFailure("enable-filter", result.outcome)?.let { return it }
+    }
+    val after = readBack(page.path)?.let {
+        DeviceControlParse.parseMacFilter(it)
+    } ?: return WriteResult.SentButUnconfirmed(
+        "Stage enable-filter was sent, but the page could not be " +
+            "read back. Refresh and check the current state.",
+    )
     recordWriteResult(
-        "macBlock read-back: entryPresent=$entryPresent " +
+        "macBlock enable-filter read-back: listed=${after.isListed(mac)} " +
             "enabled=${after.enabled} mode=${after.mode}",
     )
     return when {
-        !entryPresent -> WriteResult.Failed(
-            "The router did not keep the MAC filter entry for $mac. " +
-                "The device is not blocked from Wi-Fi.",
+        after.isEffectivelyBlocked(mac) -> WriteResult.Confirmed(
+            "Block activated and confirmed by read-back: listed, " +
+                "filter on, blacklist. The device should disconnect " +
+                "from Wi-Fi (LAN cable would still work).",
         )
-        after.enabled == true && after.mode == FilterMode.BLACKLIST ->
-            WriteResult.Confirmed(
-                "$mac is in the WLAN MAC blacklist and the filter is on. " +
-                    "The device should disconnect from Wi-Fi; it can still " +
-                    "connect by LAN cable.",
-            )
-        after.enabled == false -> WriteResult.SentButUnconfirmed(
-            "$mac is in the MAC filter list, but the filter still reads as " +
-                "off, so the device may not be disconnected yet. Turn the " +
-                "filter on in the router panel.",
+        !after.isListed(mac) -> WriteResult.Failed(
+            "Stage enable-filter: the entry is no longer listed after " +
+                "the write, so the device is not blocked.",
         )
-        after.mode == FilterMode.WHITELIST -> WriteResult.SentButUnconfirmed(
-            "$mac is in the MAC filter list, but the filter reads as " +
-                "whitelist mode, which allows listed devices. Check the " +
-                "mode in the router panel before relying on this block.",
+        after.enabled == false -> WriteResult.Failed(
+            "Stage enable-filter: read-back still shows the MAC " +
+                "filter off, so the device is listed but NOT " +
+                "disconnected. Send the diagnostics report " +
+                "(Settings → Diagnostics → Send to Muse) — it now " +
+                "carries the page recipe and this write log.",
+        )
+        after.mode == FilterMode.WHITELIST -> WriteResult.Failed(
+            "Stage set-blacklist: read-back still shows whitelist " +
+                "mode, which allows listed devices. The device is " +
+                "NOT blocked.",
         )
         else -> WriteResult.SentButUnconfirmed(
-            "$mac is in the MAC filter list (read back from the router), " +
-                "but the filter's on/off or blacklist mode could not be " +
-                "read on this firmware. Confirm the device actually " +
-                "disconnects from Wi-Fi.",
+            "The entry is listed (read back), but filter on/off or " +
+                "blacklist mode could not be read on this firmware. " +
+                "Confirm the device actually disconnects from Wi-Fi.",
         )
     }
 }
@@ -426,46 +568,65 @@ private fun RouterClient.PanelSession.macUnblock(
     state: MacFilterState,
     mac: String,
 ): WriteResult {
+    recordRecipePage("macfilter", page)
     val entry = state.entryFor(mac)
-        ?: return WriteResult.Confirmed("$mac is not in the WLAN MAC filter list.")
+        ?: return WriteResult.Confirmed("This device is not in the WLAN MAC filter list.")
     val domain = entry.domain
         ?: return WriteResult.Unavailable(
-            "The MAC filter entry for $mac has no identifiable instance " +
-                "path on this firmware, so FiberDeck cannot delete it " +
-                "safely. Remove it in the router panel.",
+            "Stage remove-entry: the MAC filter entry has no " +
+                "identifiable instance path on this firmware, so " +
+                "FiberDeck cannot delete it safely. Remove it in " +
+                "the router panel, or send the diagnostics report.",
         )
-    val outcome = postWrite(page, CgiKind.DEL, domain)
-    if (outcome.tokenMissing) {
-        return WriteResult.Unavailable(
-            "The router did not provide a write token for the MAC filter " +
-                "page, so nothing was sent.",
-        )
+    val vars = mapOf(
+        "domain" to domain,
+        "Domain" to domain,
+        "instId" to domain,
+        "instance" to domain,
+        "index" to domain.substringAfterLast('.'),
+        "idx" to domain.substringAfterLast('.'),
+        "mac" to mac,
+        "MacAddr" to mac,
+        "MACAddress" to mac,
+    )
+    when (val result = executeRecipeWrite(
+        label = "macfilter",
+        pagePath = page.path,
+        stage = "remove-entry",
+        kind = CgiKind.DEL,
+        recipeParts = arrayOf("MacFilter", "MAC", "Filter", "Delete", "Del"),
+        vars = vars,
+        desired = { field ->
+            if (field.contains("mac", true)) mac else null
+        },
+    )) {
+        is RecipeOutcome.Gate -> return WriteResult.Unavailable(result.reason)
+        is RecipeOutcome.Posted ->
+            stageFailure("remove-entry", result.outcome)?.let { return it }
     }
-    if (outcome.code == 403) {
-        return WriteResult.Failed(
-            "The router rejected the MAC filter delete (HTTP 403 — token " +
-                "or session). The entry is still in place as far as " +
-                "FiberDeck can tell.",
-        )
-    }
-    val readBackPage = readBack(page.path)
-        ?: return unconfirmedAfterPost(outcome, "MAC unblock")
-    val after = DeviceControlParse.parseMacFilter(readBackPage)
-    recordWriteResult("macUnblock read-back: entryGone=${after.entryFor(mac) == null}")
-    return if (after.entryFor(mac) == null) {
+    val after = readBack(page.path)?.let {
+        DeviceControlParse.parseMacFilter(it)
+    } ?: return WriteResult.SentButUnconfirmed(
+        "Stage remove-entry was sent, but the page could not be read " +
+            "back. Refresh and check the current state.",
+    )
+    recordWriteResult(
+        "macUnblock remove-entry read-back: entryGone=${!after.isListed(mac)}",
+    )
+    return if (!after.isListed(mac)) {
         WriteResult.Confirmed(
-            "$mac was removed from the WLAN MAC filter list. It can join " +
-                "Wi-Fi again (it may need to reconnect manually).",
+            "Removed from the WLAN MAC filter list (confirmed by " +
+                "read-back). It can join Wi-Fi again; it may need " +
+                "to reconnect manually.",
         )
     } else {
         WriteResult.Failed(
-            "The router kept the MAC filter entry for $mac, so it is " +
-                "still blocked from Wi-Fi.",
+            "Stage remove-entry: read-back shows the entry is still " +
+                "listed, so it was not removed. Send the diagnostics " +
+                "report (Settings → Diagnostics → Send to Muse).",
         )
     }
 }
-
-// ---- IP filter (block internet, stay connected) -----------------------------------
 
 suspend fun RouterClient.setInternetBlocked(
     macAddress: String,
@@ -514,11 +675,11 @@ private fun RouterClient.PanelSession.internetBlock(
     if (!PanelWrite.isValidIpv4(targetIp)) {
         return WriteResult.Unavailable("The device IP ($targetIp) is not a valid IPv4 address.")
     }
-    if (ipState.isBlocked(targetIp)) {
+    if (ipState.isEffectivelyBlocked(targetIp)) {
         return WriteResult.Confirmed(
-            "An IP filter rule already blocks internet for $targetIp " +
-                "(read back from the router). The device stays connected " +
-                "to the home network.",
+            "Internet is already effectively blocked for this device: " +
+                "rule in place and filter on (read from the router). " +
+                "It stays connected to the home network.",
         )
     }
     // A rule may already exist with the filter off/unreadable: then only
@@ -543,109 +704,151 @@ private fun RouterClient.PanelSession.internetBlock(
         }
     }
 
-    // Step 2: add the blacklist rule for exactly this IP (skipped when
-    // a rule already exists and only the enable toggle is missing).
-    val ruleOutcome = if (existingRule != null) {
-        RouterClient.PostOutcome(code = 200)
-    } else {
-        // Step 2: complete rule (source+dest+ports+protocol) from the
-        // page's own stFilterIn signature — source-only was dropped.
-        val fields = DeviceControlParse.buildIpRuleFields(ipPage, ipState, targetIp)
-            ?: return WriteResult.Unavailable(
-                "The IP filter page was found and $targetIp is now reserved, but " +
-                    "FiberDeck could not identify the rule's LAN IP field on this " +
-                    "firmware, so it will not guess the rule write.",
+    // Step 2: add the rule via the page's own recipe (complete
+    // stFilterIn fields), skipped when a rule already exists.
+    recordRecipePage("ipincoming", ipPage)
+    if (existingRule == null) {
+        val ruleFields = DeviceControlParse.buildIpRuleFields(
+            ipPage, ipState, targetIp,
+        )?.toMap().orEmpty()
+        when (val result = executeRecipeWrite(
+            label = "ipincoming",
+            pagePath = ipPage.path,
+            stage = "add-rule",
+            kind = CgiKind.ADD,
+            recipeParts = arrayOf("IpFilter", "FilterIn", "SourceIP", "Filter"),
+            requiredFieldParts = arrayOf("SourceIP", "LanStart", "StartIp"),
+            desired = { field ->
+                ruleFields.entries.firstOrNull {
+                    it.key.equals(field, true)
+                }?.value ?: when {
+                    field.contains("SourceIP", true) ||
+                        field.contains("LanStart", true) ||
+                        field.contains("LanEnd", true) -> targetIp
+                    field.contains("enable", true) -> "1"
+                    else -> null
+                }
+            },
+        )) {
+            is RecipeOutcome.Gate -> return WriteResult.Unavailable(
+                result.reason + " The fixed IP reservation stays.",
             )
-        val collection = ipPage.action(CgiKind.ADD, "IpFilter")?.xPath
-            ?: ipPage.action(CgiKind.ADD, "Filter")?.xPath
-            ?: ipPage.action(CgiKind.ADD, "Security")?.xPath
-            ?: ipState.rules.firstNotNullOfOrNull { it.domain?.let(PanelWrite::parentPath) }
-            ?: ipState.configDomain?.let { "$it.IpFilterIn" }
-            ?: return WriteResult.Unavailable(
-                "The IP filter page was found and $targetIp is now reserved, " +
-                    "but FiberDeck could not identify where new rules are " +
-                    "added on this firmware, so it will not guess the rule write.",
-            )
-        postWrite(ipPage, CgiKind.ADD, collection, fields)
-    }
-
-    if (ruleOutcome.tokenMissing) {
-        return WriteResult.Unavailable(
-            "The router did not provide a write token for the IP filter " +
-                "page, so the block rule was not sent. $targetIp remains " +
-                "reserved as a fixed IP.",
-        )
-    }
-    if (ruleOutcome.code == 403) {
-        return WriteResult.Failed(
-            "The router rejected the IP filter rule (HTTP 403 — token or " +
-                "session). Internet is not blocked for $targetIp.",
-        )
-    }
-
-    // Step 3: enable the filter via the one verified toggle. Semantics
-    // of IpFilterInRight are unverified (PROTOCOL.md), so only flip a
-    // readable 0 -> 1, or set 1 on the known incoming page, and say so.
-    var toggleNote = ""
-    val toggleField = if (ipState.outgoing == true) "IpFilterOutRight" else "IpFilterInRight"
-    if (ipState.enabled != true || ipState.mode != FilterMode.BLACKLIST) {
-        val toggleFields = mutableListOf(toggleField to "1")
-        // Policy/mode field (stPortFilter ipFilterInPolicy): set the
-        // page's own blacklist value when identifiable — a rule under
-        // whitelist/hybrid policy does not block this device.
-        val configFields = DeviceControlParse.configRow(
-            ipPage, "X_HW_Security", "IpFilter", "IPFilter",
-        )?.fields?.keys.orEmpty()
-        val policyField = PanelWrite.identifyField(
-            ipPage, configFields, "IpFilterInPolicy", "IpFilterOutPolicy",
-            "FilterPolicy", "Policy",
-        )
-        val blacklistValue = ipPage.selectOptions["blacklist"]
-        if (policyField != null && blacklistValue != null &&
-            ipState.mode != FilterMode.BLACKLIST
-        ) {
-            toggleFields.add(policyField to blacklistValue)
+            is RecipeOutcome.Posted ->
+                stageFailure("add-rule", result.outcome)?.let { return it }
         }
-        val toggleOutcome = postWrite(
-            page = ipPage,
-            kind = CgiKind.SET,
-            xPath = ipState.configDomain ?: SECURITY_OBJECT,
-            fields = toggleFields,
-            actionPathOverride = "/html/security/set.cgi",
+        val afterAdd = readBack(ipPage.path)?.let {
+            DeviceControlParse.parseIpFilter(it)
+        } ?: return WriteResult.SentButUnconfirmed(
+            "Stage add-rule was sent, but the page could not be read back.",
         )
-        toggleNote = if (toggleOutcome.tokenMissing || toggleOutcome.code == 403) {
-            " The filter on/off toggle could not be sent, so the rule may " +
-                "not be active yet."
-        } else {
-            " The filter toggle ($toggleField) was set to 1; its exact " +
-                "meaning is unverified on this firmware, so confirm on " +
-                "the device that internet actually stops."
+        recordWriteResult(
+            "ipBlock add-rule read-back: rule=${afterAdd.ruleForIp(targetIp) != null} " +
+                "enabled=${afterAdd.enabled} mode=${afterAdd.mode}",
+        )
+        if (afterAdd.ruleForIp(targetIp) == null) {
+            return WriteResult.Failed(
+                "Stage add-rule: the router did not keep an IP filter " +
+                    "rule for this device. Internet is not blocked. " +
+                    "Send the diagnostics report if this repeats.",
+            )
+        }
+        if (afterAdd.isEffectivelyBlocked(targetIp)) {
+            return WriteResult.Confirmed(
+                "Internet block confirmed by read-back: rule in " +
+                    "place and filter on. The device stays connected " +
+                    "to Wi-Fi/LAN but should have no internet.",
+            )
         }
     }
 
-    val readBackPage = readBack(ipPage.path)
-        ?: return unconfirmedAfterPost(ruleOutcome, "internet block")
-    val after = DeviceControlParse.parseIpFilter(readBackPage)
-    val rulePresent = after.ruleForIp(targetIp) != null
+    // Step 3: enable + blacklist policy via the page config recipe on
+    // a fresh page/token. Fallback: the one verified toggle endpoint
+    // (html/security/set.cgi, x.IpFilterInRight) when the page JS
+    // recipe cannot be proven — logged either way.
+    val blacklist = blacklistValue(ipPage)
+    val toggleField =
+        if (ipState.outgoing == true) "IpFilterOutRight" else "IpFilterInRight"
+    when (val result = executeRecipeWrite(
+        label = "ipincoming",
+        pagePath = ipPage.path,
+        stage = "enable-filter",
+        kind = CgiKind.SET,
+        recipeParts = arrayOf(
+            "IpFilterInRight", "IpFilterOutRight", "Right", "Policy",
+            "Enable", "IpFilter",
+        ),
+        desired = { field ->
+            when {
+                field.contains("policy", true) ||
+                    field.contains("mode", true) -> blacklist
+                field.contains("right", true) ||
+                    field.contains("enable", true) -> "1"
+                else -> null
+            }
+        },
+    )) {
+        is RecipeOutcome.Gate -> {
+            recordWriteResult(
+                "ipincoming enable-filter recipe gate; verified toggle fallback",
+            )
+            val fresh = try {
+                fetchPage(ipPage.path)
+            } catch (_: RouterException.SessionExpired) {
+                null
+            } ?: return WriteResult.Unavailable(result.reason)
+            val fields = mutableListOf(toggleField to "1")
+            val policyField = PanelWrite.identifyField(
+                fresh,
+                DeviceControlParse.configRow(
+                    fresh, "X_HW_Security", "IpFilter", "IPFilter",
+                )?.fields?.keys.orEmpty(),
+                "IpFilterInPolicy", "IpFilterOutPolicy", "Policy",
+            )
+            if (policyField != null && blacklist != null) {
+                fields += policyField to blacklist
+            }
+            val outcome = postWrite(
+                page = fresh,
+                kind = CgiKind.SET,
+                xPath = ipState.configDomain ?: SECURITY_OBJECT,
+                fields = fields,
+                actionPathOverride = "/html/security/set.cgi",
+            )
+            stageFailure("enable-filter", outcome)?.let { return it }
+        }
+        is RecipeOutcome.Posted ->
+            stageFailure("enable-filter", result.outcome)?.let { return it }
+    }
+    val after = readBack(ipPage.path)?.let {
+        DeviceControlParse.parseIpFilter(it)
+    } ?: return WriteResult.SentButUnconfirmed(
+        "Stage enable-filter was sent, but the page could not be read back.",
+    )
     recordWriteResult(
-        "ipBlock read-back: rulePresent=$rulePresent " +
+        "ipBlock enable-filter read-back: rule=${after.ruleForIp(targetIp) != null} " +
             "enabled=${after.enabled} mode=${after.mode} rules=${after.rules.size}",
     )
     return when {
-        !rulePresent -> WriteResult.Failed(
-            "The router did not keep an IP filter rule for $targetIp. " +
-                "Internet is not blocked. ($targetIp remains reserved.)",
+        after.isEffectivelyBlocked(targetIp) -> WriteResult.Confirmed(
+            "Internet block activated and confirmed by read-back: " +
+                "rule in place and filter on. The device stays " +
+                "connected to Wi-Fi/LAN but should have no internet. " +
+                "Confirm on the device that internet actually stops.",
         )
-        after.enabled == true -> WriteResult.Confirmed(
-            "An IP filter rule for $targetIp is in place and the filter " +
-                "reads as on (read back from the router). The device " +
-                "stays connected to Wi-Fi/LAN but should have no " +
-                "internet.$toggleNote",
+        after.ruleForIp(targetIp) == null -> WriteResult.Failed(
+            "Stage enable-filter: the rule is no longer listed after " +
+                "the write, so internet is not blocked.",
+        )
+        after.enabled == false -> WriteResult.Failed(
+            "Stage enable-filter: read-back still shows the IP " +
+                "filter off, so the rule is listed but internet is " +
+                "NOT blocked. Send the diagnostics report " +
+                "(Settings → Diagnostics → Send to Muse).",
         )
         else -> WriteResult.SentButUnconfirmed(
-            "An IP filter rule for $targetIp is in place (read back from " +
-                "the router), but the filter's on/off state could not be " +
-                "confirmed as on, so internet may still work.$toggleNote",
+            "The rule is listed (read back), but the filter on/off " +
+                "state could not be read. Confirm on the device " +
+                "whether internet actually stops.",
         )
     }
 }
@@ -679,50 +882,56 @@ private fun RouterClient.PanelSession.internetUnblock(
                 "(read from the router).",
         )
     }
-    var lastOutcome: RouterClient.PostOutcome? = null
+    recordRecipePage("ipincoming", ipPage)
     for (rule in rules) {
         val domain = rule.domain
             ?: return WriteResult.Unavailable(
-                "The IP filter rule for ${rule.lanStartIp} has no " +
+                "Stage remove-rule: the IP filter rule has no " +
                     "identifiable instance path, so FiberDeck cannot " +
                     "delete it safely. Remove it in the router panel.",
             )
-        val outcome = postWrite(ipPage, CgiKind.DEL, domain)
-        if (outcome.tokenMissing) {
-            return WriteResult.Unavailable(
-                "The router did not provide a write token for the IP " +
-                    "filter page, so nothing was sent.",
-            )
-        }
-        if (outcome.code == 403) {
-            return WriteResult.Failed(
-                "The router rejected the IP filter delete (HTTP 403 — " +
-                    "token or session). The rule is still in place as " +
-                    "far as FiberDeck can tell.",
-            )
-        }
-        lastOutcome = outcome
-    }
-    val readBackPage = readBack(ipPage.path)
-        ?: return unconfirmedAfterPost(
-            lastOutcome ?: RouterClient.PostOutcome(code = 200),
-            "internet unblock",
+        val vars = mapOf(
+            "domain" to domain,
+            "Domain" to domain,
+            "instId" to domain,
+            "instance" to domain,
+            "index" to domain.substringAfterLast('.'),
+            "idx" to domain.substringAfterLast('.'),
         )
-    val after = DeviceControlParse.parseIpFilter(readBackPage)
+        when (val result = executeRecipeWrite(
+            label = "ipincoming",
+            pagePath = ipPage.path,
+            stage = "remove-rule",
+            kind = CgiKind.DEL,
+            recipeParts = arrayOf("IpFilter", "FilterIn", "Filter", "Delete", "Del"),
+            vars = vars,
+        )) {
+            is RecipeOutcome.Gate -> return WriteResult.Unavailable(result.reason)
+            is RecipeOutcome.Posted ->
+                stageFailure("remove-rule", result.outcome)?.let { return it }
+        }
+    }
+    val after = readBack(ipPage.path)?.let {
+        DeviceControlParse.parseIpFilter(it)
+    } ?: return WriteResult.SentButUnconfirmed(
+        "Stage remove-rule was sent, but the page could not be read back.",
+    )
     val stillBlocked = after.rules.any { rule ->
         targetIps.any { rule.isExactIpRule(it) }
     }
-    recordWriteResult("ipUnblock read-back: ruleGone=${!stillBlocked}")
+    recordWriteResult("ipUnblock remove-rule read-back: ruleGone=${!stillBlocked}")
     return if (!stillBlocked) {
         WriteResult.Confirmed(
-            "The IP filter rule for ${targetIps.joinToString(" / ")} was " +
-                "removed. Internet should work again for this device. " +
-                "Its fixed IP reservation was left in place.",
+            "The IP filter rule was removed (confirmed by " +
+                "read-back). Internet should work again for this " +
+                "device. Its fixed IP reservation was left in place.",
         )
     } else {
         WriteResult.Failed(
-            "The router kept the IP filter rule, so internet is still " +
-                "blocked for this device.",
+            "Stage remove-rule: read-back shows the rule is still " +
+                "listed, so internet is still blocked. Send the " +
+                "diagnostics report (Settings → Diagnostics → " +
+                "Send to Muse).",
         )
     }
 }

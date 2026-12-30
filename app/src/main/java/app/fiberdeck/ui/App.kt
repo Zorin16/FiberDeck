@@ -147,6 +147,7 @@ private fun MainContent(state: UiState, viewModel: FiberViewModel) {
                     viewModel.selectTab(MainTab.WIFI)
                 },
                 onPrepareDiagnostics = viewModel::prepareFullDiagnostics,
+                onClearActionLog = viewModel::clearActionLog,
                 onCheckUpdates = { viewModel.checkForUpdates(manual = true) },
                 onDownloadUpdate = viewModel::downloadUpdate,
                 onInstallUpdate = viewModel::installUpdate,

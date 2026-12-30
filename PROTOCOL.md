@@ -749,3 +749,27 @@ logs in as telecomadmin but feature-detects anyway.
 - Block state for badges/toggles is read from macfilter/ipincoming
   on Devices load; "blocked" badge requires filter on (+blacklist
   for MAC), otherwise "listed — not confirmed on".
+
+## 10. v1.7.0 page-recipe writes + action log (unconfirmed until retest)
+
+- v1.6.0 evidence: MAC entry listed, filter off, device online,
+  toggle ON, unblock reverted silently. Guessed enable/delete
+  writes + reused page token across writes are the suspect class.
+- Writes now parse the page's own submit recipe at runtime
+  (webSubmitForm setAction template with {var} placeholders,
+  addParameter fields + control ids, form control state, token
+  field name). Confidence gate: unproven recipe sends nothing and
+  names the missing pieces. Each write refetches the page first
+  (fresh token). Block = add-entry stage, read-back, then
+  enable+blacklist stage, read-back must show listed+on+blacklist.
+  Unblock = page delete recipe with entry domain, read-back absent.
+  IP filter same; verified IpFilterInRight toggle only as logged
+  fallback when its config recipe is unproven.
+- Toggle = effective state only (listed+on+blacklist / rule+on).
+  Listed-but-off: toggle OFF, Activate primary, Remove secondary.
+- Enable/mode reading prefers rendered control state and config-row
+  fields; JS var fallback takes the last assignment and generic
+  "Enable" only as a whole name (defaults/unrelated vars faked off).
+- Persistent redacted action log + Settings Diagnostics health +
+  share-sheet report (text + file). Redaction at record time and
+  again on the whole report; capped 300 entries / 128 KB.
