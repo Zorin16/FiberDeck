@@ -361,6 +361,166 @@ class LoginFlowTest {
         assertTrue(!submits.single().body!!.contains("Token"))
     }
 
+    // Fixture matching the user's actual plain HG8245 diagnostics
+    // (v1.0.4, 2026-12-30): inline JS in / with GetRandCnt,
+    // txt_Username/txt_Password, hex_md5, base64encode, login.cgi;
+    // external /js/md5.js + jquery; NO rid/RndSecurityFormat markers.
+    private val embeddedTokenPage = """
+        <html><head>
+        <script src="/js/md5.js"></script>
+        <script src="/js/lib/jquery.min.js"></script>
+        <script>
+        function GetRandCnt() {return 'a1b2c3d4e5f60708'}
+        function base64encode(str) { return str; }
+        function SubmitForm() {
+            var Username = document.getElementById('txt_Username');
+            var Password = document.getElementById('txt_Password');
+            var Language = 'english';
+            var cnt = GetRandCnt();
+            var Form = new webSubmitForm();
+            Form.addParameter('UserName', Username.value);
+            Form.addParameter('PassWord', base64encode(Password.value));
+            Form.addParameter('Language', Language);
+            Form.addParameter('x.X_HW_Token', cnt);
+            Form.setAction('login.cgi?RequestFile=html/index.asp');
+            Form.submit();
+            return true;
+        }
+        </script></head>
+        <body><input id="txt_Username">
+        <input id="txt_Password" type="password"></body></html>
+    """.trimIndent()
+
+    @Test
+    fun `embedded GetRandCnt token form submits exact body once`() {
+        val scheme = LoginSchemeDetector.detect(
+            embeddedTokenPage,
+            listOf("function hex_md5(s){return s;}", "// jquery"),
+        )
+        assertEquals(LoginMode.EMBEDDED_TOKEN_FORM, scheme.mode)
+        assertEquals(PasswordTransform.BASE64, scheme.transform)
+        assertEquals("x.X_HW_Token", scheme.tokenField)
+        assertEquals("a1b2c3d4e5f60708", scheme.embeddedToken)
+        assertEquals(
+            "/login.cgi?RequestFile=html/index.asp", scheme.submitPath(),
+        )
+        assertEquals(listOf("RequestFile"), scheme.loginQueryKeys())
+
+        val transport = FakeTransport { req, fake ->
+            when {
+                req.path == "/" -> response(embeddedTokenPage)
+                req.path == "/js/md5.js" ->
+                    response("function hex_md5(s){return s;}")
+                req.path == "/js/lib/jquery.min.js" -> response("// jquery")
+                req.path.startsWith("/login.cgi") -> {
+                    fake.setCookie("Cookie", "sid=abc:Language:english:id=1")
+                    response("<html>index.asp</html>")
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        // No token endpoint probe: it 404s on this firmware.
+        assertEquals(
+            0,
+            transport.requests.count { it.path.contains("GetRandCount") },
+        )
+        val submits = transport.requests.filter { it.path.startsWith("/login.cgi") }
+        assertEquals(1, submits.size)
+        assertEquals("POST", submits.single().method)
+        assertEquals(
+            "/login.cgi?RequestFile=html/index.asp", submits.single().path,
+        )
+        // password "secret" -> base64 c2VjcmV0, nonce as token field.
+        assertEquals(
+            "UserName=telecomadmin&PassWord=c2VjcmV0&Language=english" +
+                "&x.X_HW_Token=a1b2c3d4e5f60708",
+            submits.single().body,
+        )
+    }
+
+    @Test
+    fun `embedded variant without addParameter token still uses nonce`() {
+        val page = embeddedTokenPage.replace(
+            "Form.addParameter('x.X_HW_Token', cnt);", "",
+        )
+        val scheme = LoginSchemeDetector.detect(page)
+        assertEquals(LoginMode.EMBEDDED_TOKEN_FORM, scheme.mode)
+        assertEquals("x.X_HW_Token", scheme.tokenField)
+        assertEquals("a1b2c3d4e5f60708", scheme.embeddedToken)
+    }
+
+    @Test
+    fun `nonce parse variants and transform order`() {
+        val assigned = embeddedTokenPage.replace(
+            "function GetRandCnt() {return 'a1b2c3d4e5f60708'}",
+            "var GetRandCnt = function() { return (\"ffee001122334455\"); };",
+        )
+        assertEquals(
+            "ffee001122334455",
+            LoginSchemeDetector.detect(assigned).embeddedNonce,
+        )
+        val base64Md5 = embeddedTokenPage.replace(
+            "base64encode(Password.value)",
+            "base64encode(hex_md5(Password.value))",
+        )
+        val scheme = LoginSchemeDetector.detect(base64Md5)
+        assertEquals(PasswordTransform.BASE64_OF_MD5_HEX, scheme.transform)
+        // base64 of md5hex("admin") = base64("21232f297a57a5a743894a0e4a801fc3")
+        assertEquals(
+            "MjEyMzJmMjk3YTU3YTVhNzQzODk0YTBlNGE4MDFmYzM=",
+            scheme.encodePassword("admin"),
+        )
+        val md5Base64 = embeddedTokenPage.replace(
+            "base64encode(Password.value)",
+            "hex_md5(base64encode(Password.value))",
+        )
+        assertEquals(
+            PasswordTransform.MD5_HEX_OF_BASE64,
+            LoginSchemeDetector.detect(md5Base64).transform,
+        )
+    }
+
+    @Test
+    fun `embedded token rejection diagnostics show scheme without values`() {
+        val transport = FakeTransport { req, _ ->
+            when {
+                req.path == "/" -> response(embeddedTokenPage)
+                req.path.startsWith("/js/") -> response("// js")
+                req.path.startsWith("/login.cgi") -> response(
+                    "<html><head><title>Login</title></head>" +
+                        "<input id=\"txt_Password\"></html>",
+                )
+                else -> response("", 404)
+            }
+        }
+        try {
+            client(transport).loginLocked()
+            fail("expected BadCredentials")
+        } catch (e: RouterException.BadCredentials) {
+            val diag = e.diagnostics!!
+            assertTrue(diag.contains("chosen mode: EMBEDDED_TOKEN_FORM"))
+            assertTrue(diag.contains("GetRandCnt nonce found"))
+            assertTrue(diag.contains("token field x.X_HW_Token"))
+            assertTrue(diag.contains("password transform BASE64"))
+            assertTrue(diag.contains("form action /login.cgi"))
+            assertTrue(diag.contains("query keys RequestFile"))
+            assertTrue(diag.contains("shape: login form again"))
+            assertTrue(diag.contains("title: Login"))
+            // Redaction: no username, password, nonce, query value.
+            assertTrue(!diag.contains("telecomadmin"))
+            assertTrue(!diag.contains("secret"))
+            assertTrue(!diag.contains("a1b2c3d4e5f60708"))
+            assertTrue(!diag.contains("html/index.asp"))
+        }
+        assertEquals(
+            1,
+            transport.requests.count { it.path.startsWith("/login.cgi") },
+        )
+    }
+
     @Test
     fun `failure kinds are plain and credential-free`() {
         assertEquals("timed out", failureKind(SocketTimeoutException()))

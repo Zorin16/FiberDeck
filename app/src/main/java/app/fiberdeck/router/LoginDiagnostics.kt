@@ -45,6 +45,24 @@ class LoginDiagnostics {
         lines += "chosen mode: $mode ($detail)"
     }
 
+    /**
+     * Detection summary: nonce presence (never its value), token
+     * field name, password transform, form action path and query
+     * KEYS only (values can carry tokens).
+     */
+    fun scheme(
+        nonceFound: Boolean,
+        tokenField: String,
+        transform: String,
+        actionPath: String,
+        queryKeys: List<String>,
+    ) {
+        lines += "scheme: GetRandCnt nonce ${if (nonceFound) "found" else "not found"}" +
+            ", token field $tokenField, password transform $transform" +
+            ", form action ${cleanPath(actionPath)}" +
+            if (queryKeys.isEmpty()) "" else " query keys ${queryKeys.joinToString(",")}"
+    }
+
     fun submit(method: String, path: String, code: Int?, bytes: Int?, shape: String) {
         lines += "submit $method ${cleanPath(path)} -> " +
             (code?.let { "HTTP $it, ${bytes ?: 0} bytes" } ?: "no response") +
@@ -77,7 +95,26 @@ class LoginDiagnostics {
                 parts += "login form again"
             }
             if (body.isBlank()) parts += "empty body"
-            return if (parts.isEmpty()) "unrecognized" else parts.joinToString("+")
+            val shape = if (parts.isEmpty()) "unrecognized" else parts.joinToString("+")
+            // Title + first-line KIND only: the raw first line of a
+            // re-rendered login page can carry the fresh nonce.
+            val title = pageTitle(body)
+                ?.replace(Regex("""<[^>]*>"""), " ")
+                ?.replace(Regex("""\s+"""), " ")?.trim()?.take(60)
+                ?.takeIf { it.isNotEmpty() }
+            val firstLine = body.lineSequence()
+                .firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            val firstKind = when {
+                firstLine.startsWith("<html", true) ||
+                    firstLine.startsWith("<!DOCTYPE", true) -> "html"
+                firstLine.startsWith("<script", true) -> "script"
+                firstLine.startsWith("var ", true) -> "var"
+                firstLine.startsWith("<frameset", true) -> "frameset"
+                firstLine.isEmpty() -> "none"
+                else -> "other"
+            }
+            return shape + ", first line: $firstKind" +
+                (title?.let { ", title: $it" } ?: "")
         }
     }
 }

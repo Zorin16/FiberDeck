@@ -525,3 +525,25 @@ logs in as telecomadmin but feature-detects anyway.
   correct relative resolution, marker variants, nonce
   endpoint) and adds copyable redacted login diagnostics.
   Login still unconfirmed until v1.0.4 retest.
+- v1.0.4 diagnostics (user's plain HG8245, verbatim): `fetch / ->
+  HTTP 200, 13775 bytes`, no page title, markers in `/`:
+  GetRandCnt, txt_Username, txt_Password, hex_md5, base64encode,
+  login.cgi; scripts `/js/md5.js` (hex_md5) and
+  `/js/lib/jquery.min.js` (no markers); chosen NO_TOKEN_FORM;
+  `submit POST /login.cgi -> HTTP 200, 455 bytes, shape:
+  unrecognized`. Conclusion: login JS is inline, this is NOT the
+  cookie-rid panel (no rid=/RndSecurityFormat markers anywhere),
+  and the GetRandCnt nonce embedded in the page is the form token
+  the submit must carry — token-less submit is rejected.
+- v1.0.5 EMBEDDED_TOKEN_FORM: GetRandCnt nonce + txt_Username +
+  login.cgi + base64encode (or an addParameter valued by the
+  nonce/cnt variable) → POST form with the embedded nonce as the
+  token field (`x.X_HW_Token` unless JS names another), field
+  names / password transform (incl. base64-of-md5 order) / form
+  action path+query parsed from the JS addParameter/setAction
+  expressions. Diagnostics add scheme line (nonce found yes/no,
+  token field, transform, action path, query keys only) and
+  submit title/first-line kind; values never recorded. Exactly
+  one credential attempt. Login unconfirmed until v1.0.5 retest;
+  3 credential attempts consumed across versions — user must not
+  retry until v1.0.5, then only once.

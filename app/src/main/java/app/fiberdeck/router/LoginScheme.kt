@@ -11,7 +11,15 @@ import java.util.Base64
  * actually uses — wrong guesses count toward the panel lockout, so the
  * app never blind-retries encodings.
  */
-enum class PasswordTransform { BASE64, MD5_HEX, SHA256_HEX, PLAIN }
+enum class PasswordTransform {
+    BASE64, MD5_HEX, SHA256_HEX, PLAIN,
+
+    /** `base64encode(hex_md5(password))` — both helpers in the page JS. */
+    BASE64_OF_MD5_HEX,
+
+    /** `hex_md5(base64encode(password))`. */
+    MD5_HEX_OF_BASE64,
+}
 
 /**
  * Which login mechanism this firmware's page actually uses:
@@ -23,10 +31,20 @@ enum class PasswordTransform { BASE64, MD5_HEX, SHA256_HEX, PLAIN }
  *    `Cookie=rid=<sha256 chain>:Language:<lang>:id=-1` cookie from
  *    nonce + username + md5(password), then navigates GET /login.cgi.
  *    No token endpoint exists and no form fields are posted.
+ *  - [EMBEDDED_TOKEN_FORM]: the user's plain HG8245 variant,
+ *    confirmed by v1.0.4 diagnostics (2026-12-30): login JS is
+ *    inline in `/` with `GetRandCnt` + `txt_Username`/`txt_Password`
+ *    + `hex_md5` + `base64encode` + `login.cgi`, external
+ *    `/js/md5.js` and jquery, and NO `rid=`/`RndSecurityFormat`
+ *    markers — so it is not the cookie-rid panel, and the token
+ *    endpoint 404s. The nonce `GetRandCnt()` returns is embedded
+ *    in the page and rides the form submit as the token field
+ *    (`x.X_HW_Token` unless the JS names another), with the
+ *    password transform the JS addParameter expression defines.
  *  - [NO_TOKEN_FORM]: page shows a credential form but no token
  *    mechanism at all — submit the form without token fields.
  */
-enum class LoginMode { TOKEN_FORM, COOKIE_RID, NO_TOKEN_FORM }
+enum class LoginMode { TOKEN_FORM, COOKIE_RID, EMBEDDED_TOKEN_FORM, NO_TOKEN_FORM }
 
 data class LoginScheme(
     val transform: PasswordTransform = PasswordTransform.BASE64,
@@ -36,6 +54,8 @@ data class LoginScheme(
     val tokenField: String = "x.X_HW_Token",
     val language: String = "english",
     val loginPath: String = "/login.cgi",
+    /** Query string from the form action (e.g. RequestFile=…), if any. */
+    val loginQuery: String? = null,
     val tokenPath: String = "/asp/GetRandCount.asp",
     /** Page JS sets `Cookie=body:Language:<lang>:id=-1` before submit. */
     val preLoginCookie: Boolean = true,
@@ -48,12 +68,27 @@ data class LoginScheme(
     val noncePath: String? = null,
 ) {
     fun encodePassword(password: String): String = when (transform) {
-        PasswordTransform.BASE64 ->
-            Base64.getEncoder().encodeToString(password.toByteArray(Charsets.UTF_8))
+        PasswordTransform.BASE64 -> base64(password)
         PasswordTransform.MD5_HEX -> digestHex("MD5", password)
         PasswordTransform.SHA256_HEX -> digestHex("SHA-256", password)
         PasswordTransform.PLAIN -> password
+        PasswordTransform.BASE64_OF_MD5_HEX ->
+            base64(digestHex("MD5", password))
+        PasswordTransform.MD5_HEX_OF_BASE64 ->
+            digestHex("MD5", base64(password))
     }
+
+    private fun base64(value: String): String =
+        Base64.getEncoder().encodeToString(value.toByteArray(Charsets.UTF_8))
+
+    /** Submit target exactly as the form action names it. */
+    fun submitPath(): String =
+        if (loginQuery.isNullOrBlank()) loginPath else "$loginPath?$loginQuery"
+
+    /** Query keys only — values never enter diagnostics. */
+    fun loginQueryKeys(): List<String> = loginQuery
+        ?.split('&')?.map { it.substringBefore('=').trim() }
+        ?.filter { it.isNotEmpty() } ?: emptyList()
 
     /**
      * Form body exactly as the panel form would send it, except base64
@@ -200,26 +235,47 @@ object LoginSchemeDetector {
             ?: "english"
         val nonce = embeddedNonce(text)
         val noncePath = nonceEndpoint(text)
+        val params = addParameters(text)
         // Looser than v1.0.3 (which required nonce + RndSecurityFormat
         // + rid= all present and missed this firmware): a nonce source
         // plus any rid-construction hint, in page or any fetched
         // script, is enough. Marker names vary by firmware build.
         val ridHint = text.contains("rid=", ignoreCase = true) ||
             text.contains("RndSecurityFormat", ignoreCase = true)
+        // The user's plain HG8245 (v1.0.4 diagnostics): inline JS with
+        // GetRandCnt + txt_Username + hex_md5 + base64encode +
+        // login.cgi, no rid markers, token endpoint 404. The embedded
+        // GetRandCnt nonce is the form token. Evidence either way:
+        // an addParameter whose value is the nonce/cnt variable, or
+        // the full marker set of that variant.
+        val nonceTokenField = params.firstOrNull { (_, expr) ->
+            expr.contains("GetRandCnt", ignoreCase = true) ||
+                Regex("""\bcnt\b""").containsMatchIn(expr)
+        }?.first
+        val embeddedVariant = nonce != null && !ridHint && (
+            nonceTokenField != null || (
+                text.contains("txt_Username") &&
+                    text.contains("login.cgi", ignoreCase = true) &&
+                    text.contains("base64encode", ignoreCase = true)
+                )
+            )
         val mode = when {
             (nonce != null || noncePath != null) && ridHint ->
                 LoginMode.COOKIE_RID
+            embeddedVariant -> LoginMode.EMBEDDED_TOKEN_FORM
             text.contains("GetRandCount") -> LoginMode.TOKEN_FORM
             else -> LoginMode.NO_TOKEN_FORM
         }
+        val action = loginAction(text)
         return LoginScheme(
-            transform = detectTransform(text),
-            userField = addParameterField(text, "UserName") ?: "UserName",
-            passwordField = addParameterField(text, "PassWord") ?: "PassWord",
-            languageField = addParameterField(text, "Language") ?: "Language",
-            tokenField = tokenField(text),
+            transform = detectTransform(text, params),
+            userField = paramField(params, "UserName", "Username") ?: "UserName",
+            passwordField = paramField(params, "PassWord", "Password") ?: "PassWord",
+            languageField = paramField(params, "Language") ?: "Language",
+            tokenField = nonceTokenField ?: tokenField(text, params),
             language = language,
-            loginPath = loginPath(text),
+            loginPath = action.first,
+            loginQuery = action.second,
             tokenPath = tokenPath(text),
             // The captured browser flow always carries this cookie on the
             // login POST; page JS that mentions it confirms, absence in a
@@ -229,7 +285,11 @@ object LoginSchemeDetector {
             preLoginCookie = true,
             mode = mode,
             embeddedNonce = nonce,
-            embeddedToken = embeddedToken(text),
+            embeddedToken = if (mode == LoginMode.EMBEDDED_TOKEN_FORM) {
+                nonce
+            } else {
+                embeddedToken(text)
+            },
             noncePath = noncePath,
         )
     }
@@ -241,7 +301,7 @@ object LoginSchemeDetector {
      */
     private fun embeddedNonce(text: String): String? {
         Regex(
-            """GetRandC(?:nt|ount)\s*\(\s*\)\s*\{[^}]{0,80}?return\s*['"]([^'"]+)['"]""",
+            """GetRandC(?:nt|ount)\s*(?:\(\s*\)|=\s*function\s*\(\s*\))\s*\{[^}]{0,80}?return\s*\(?\s*['"]([^'"]+)['"]""",
             RegexOption.IGNORE_CASE,
         ).find(text)?.groupValues?.get(1)?.trim()
             ?.takeIf { it.length >= 8 }?.let { return it }
@@ -267,21 +327,53 @@ object LoginSchemeDetector {
         return if (path.startsWith("/")) path else "/$path"
     }
 
-    private fun detectTransform(text: String): PasswordTransform {
+    /**
+     * Every `addParameter('Field', expression)` the login JS builds,
+     * in order. The expression is what decides field roles and the
+     * password transform — helper presence alone proves nothing
+     * (the user's page carries both hex_md5 and base64encode).
+     */
+    fun addParameters(text: String): List<Pair<String, String>> =
+        Regex(
+            """(?:addParameter|setParameter)\s*\(\s*['"]([^'"]+)['"]\s*,\s*([^;]{0,200}?)\s*\)\s*;""",
+        ).findAll(text)
+            .map { it.groupValues[1].trim() to it.groupValues[2].trim() }
+            .toList()
+
+    private fun paramField(
+        params: List<Pair<String, String>>,
+        vararg names: String,
+    ): String? = params.firstOrNull { (field, _) ->
+        names.any { field.equals(it, ignoreCase = true) }
+    }?.first
+
+    private fun detectTransform(
+        text: String,
+        params: List<Pair<String, String>>,
+    ): PasswordTransform {
         // Look at how PassWord is assigned/submitted, not just which
         // helper functions exist somewhere on the page.
-        val assignment = Regex(
-            """(?:addParameter|setParameter)\s*\(\s*['"]PassWord['"]\s*,\s*([^;]{0,120})""",
-        ).find(text)?.groupValues?.get(1)
+        val assignment = params.firstOrNull { (field, _) ->
+            field.equals("PassWord", ignoreCase = true) ||
+                field.equals("Password", ignoreCase = true)
+        }?.second
             ?: Regex("""['"]PassWord['"]\s*[:=]\s*([^,;]{0,120})""")
                 .find(text)?.groupValues?.get(1)
         val scope = assignment ?: text
+        val base64At = scope.indexOf("base64encode", ignoreCase = true)
+        val md5At = Regex("""(?:hex_)?md5\s*\(""", RegexOption.IGNORE_CASE)
+            .find(scope)?.range?.first ?: -1
         return when {
-            scope.contains("base64encode", ignoreCase = true) ||
-                scope.contains("base64Encode", ignoreCase = true) ->
-                PasswordTransform.BASE64
-            Regex("""\bmd5\s*\(""", RegexOption.IGNORE_CASE).containsMatchIn(scope) ->
-                PasswordTransform.MD5_HEX
+            // Both helpers wrap the password: outermost call wins the
+            // order — base64encode(hex_md5(x)) vs hex_md5(base64encode(x)).
+            base64At >= 0 && md5At >= 0 && assignment != null ->
+                if (base64At < md5At) {
+                    PasswordTransform.BASE64_OF_MD5_HEX
+                } else {
+                    PasswordTransform.MD5_HEX_OF_BASE64
+                }
+            base64At >= 0 -> PasswordTransform.BASE64
+            md5At >= 0 -> PasswordTransform.MD5_HEX
             Regex("""sha-?256\s*\(""", RegexOption.IGNORE_CASE).containsMatchIn(scope) ->
                 PasswordTransform.SHA256_HEX
             assignment != null &&
@@ -290,17 +382,9 @@ object LoginSchemeDetector {
                 PasswordTransform.PLAIN
             // No assignment found: fall back to helper presence, then to
             // the documented HG-series default.
-            text.contains("base64encode", ignoreCase = true) ->
-                PasswordTransform.BASE64
             else -> PasswordTransform.BASE64
         }
     }
-
-    private fun addParameterField(text: String, expected: String): String? =
-        Regex(
-            """(?:addParameter|setParameter)\s*\(\s*['"](${Regex.escape(expected)})['"]""",
-            RegexOption.IGNORE_CASE,
-        ).find(text)?.groupValues?.get(1)
 
     /** Hidden token field with a real value baked into the page. */
     private fun embeddedToken(text: String): String? =
@@ -313,21 +397,30 @@ object LoginSchemeDetector {
             }
             .firstOrNull { it.length >= 8 && !it.contains('<') }
 
-    private fun tokenField(text: String): String =
-        Regex(
-            """(?:addParameter|setParameter)\s*\(\s*['"]([^'"]*Token[^'"]*)['"]""",
-            RegexOption.IGNORE_CASE,
-        ).find(text)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+    private fun tokenField(
+        text: String,
+        params: List<Pair<String, String>>,
+    ): String =
+        params.firstOrNull { (field, _) ->
+            field.contains("Token", ignoreCase = true)
+        }?.first?.takeIf { it.isNotBlank() }
+            ?: Regex(
+                """(?:addParameter|setParameter)\s*\(\s*['"]([^'"]*Token[^'"]*)['"]""",
+                RegexOption.IGNORE_CASE,
+            ).find(text)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
             ?: "x.X_HW_Token"
 
-    private fun loginPath(text: String): String {
+    /** Form action path + query exactly as the JS names it. */
+    private fun loginAction(text: String): Pair<String, String?> {
         val raw = Regex("""setAction\s*\(\s*['"]([^'"]*login\.cgi[^'"]*)['"]""")
             .find(text)?.groupValues?.get(1)
             ?: Regex("""action\s*=\s*["']([^"']*login\.cgi[^"']*)["']""", RegexOption.IGNORE_CASE)
                 .find(text)?.groupValues?.get(1)
-            ?: return "/login.cgi"
+            ?: return "/login.cgi" to null
         val path = raw.substringBefore('?').trim()
-        return if (path.startsWith("/")) path else "/$path"
+        val query = raw.substringAfter('?', "").trim()
+            .takeIf { it.isNotEmpty() }
+        return (if (path.startsWith("/")) path else "/$path") to query
     }
 
     private fun tokenPath(text: String): String {

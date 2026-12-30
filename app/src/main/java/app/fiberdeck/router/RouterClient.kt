@@ -114,9 +114,18 @@ class RouterClient(
             when (scheme.mode) {
                 LoginMode.COOKIE_RID -> "old-panel cookie login"
                 LoginMode.TOKEN_FORM -> "token form"
+                LoginMode.EMBEDDED_TOKEN_FORM ->
+                    "page-embedded GetRandCnt token form"
                 LoginMode.NO_TOKEN_FORM ->
                     "no token mechanism detected, submitted without token"
             },
+        )
+        diag.scheme(
+            nonceFound = scheme.embeddedNonce != null,
+            tokenField = scheme.tokenField,
+            transform = scheme.transform.name,
+            actionPath = scheme.loginPath,
+            queryKeys = scheme.loginQueryKeys(),
         )
         if (scheme.mode == LoginMode.COOKIE_RID) {
             loginCookieRid(scheme, loginPagePath, diag)
@@ -129,6 +138,10 @@ class RouterClient(
         // submits without token fields instead of failing here.
         var tokenDetail: String? = null
         val token: String? = when {
+            scheme.mode == LoginMode.EMBEDDED_TOKEN_FORM -> {
+                tokenDetail = "page-embedded GetRandCnt token"
+                scheme.embeddedToken
+            }
             scheme.embeddedToken != null -> scheme.embeddedToken
             scheme.mode == LoginMode.NO_TOKEN_FORM -> {
                 tokenDetail = "no token on login page, submitted without token"
@@ -154,7 +167,7 @@ class RouterClient(
         val response = try {
             http.request(
                 method = "POST",
-                path = scheme.loginPath,
+                path = scheme.submitPath(),
                 headers = panelHeaders(refererPath = loginPagePath) +
                     ("Content-Type" to "application/x-www-form-urlencoded"),
                 body = scheme.formBody(username, password, token)
@@ -163,7 +176,7 @@ class RouterClient(
                 readTimeoutMs = 10_000,
             )
         } catch (e: IOException) {
-            diag.submit("POST", scheme.loginPath, null, null, failureKind(e))
+            diag.submit("POST", scheme.submitPath(), null, null, failureKind(e))
             fail(
                 RouterException.Unreachable(
                     host, e, stage = "login submit", kind = failureKind(e),
@@ -171,7 +184,7 @@ class RouterClient(
                 diag,
             )
         }
-        finishLogin(response, tokenDetail, diag, "POST", scheme.loginPath)
+        finishLogin(response, tokenDetail, diag, "POST", scheme.submitPath())
     }
 
     /**
@@ -184,13 +197,13 @@ class RouterClient(
         val response = try {
             http.request(
                 method = "GET",
-                path = scheme.loginPath,
+                path = scheme.submitPath(),
                 headers = panelHeaders(refererPath = loginPagePath),
                 retryOnStaleConnection = false,
                 readTimeoutMs = 10_000,
             )
         } catch (e: IOException) {
-            diag.submit("GET", scheme.loginPath, null, null, failureKind(e))
+            diag.submit("GET", scheme.submitPath(), null, null, failureKind(e))
             fail(
                 RouterException.Unreachable(
                     host, e, stage = "login submit", kind = failureKind(e),
@@ -198,7 +211,7 @@ class RouterClient(
                 diag,
             )
         }
-        finishLogin(response, "old-panel cookie login", diag, "GET", scheme.loginPath)
+        finishLogin(response, "old-panel cookie login", diag, "GET", scheme.submitPath())
     }
 
     private fun finishLogin(

@@ -4,6 +4,29 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.0.5] — 2026-12-30
+
+v1.0.4 diagnostics from the user's actual plain HG8245 settled the
+variant: login JS is inline in `/` (13,775 bytes) with markers
+`GetRandCnt`, `txt_Username`, `txt_Password`, `hex_md5`,
+`base64encode`, `login.cgi`; external scripts are only
+`/js/md5.js` and `/js/lib/jquery.min.js`; there are NO `rid=` or
+`RndSecurityFormat` markers, so this is not the cookie-rid panel,
+and the token endpoint 404s (v1.0.2). v1.0.4 still chose
+NO_TOKEN_FORM and the token-less submit was rejected (455-byte
+unrecognized response). v1.0.5 adds EMBEDDED_TOKEN_FORM: when the
+page carries a `GetRandCnt()` nonce with that marker set (or an
+addParameter whose value is the nonce/cnt variable), the embedded
+nonce rides the form submit as the token field (`x.X_HW_Token`
+unless the JS names another). Field names, the password transform
+(including `base64encode(hex_md5(...))` order), and the form
+action path+query are now parsed from the JS addParameter/setAction
+expressions instead of guessed. Diagnostics gained a scheme line
+(nonce found yes/no — never the value, token field, transform,
+action path, query keys only) and submit title/first-line kind.
+Still exactly one credential attempt per tap. Router login remains
+to be confirmed on device.
+
 ## [1.0.4] — 2026-12-30
 
 v1.0.3 on-device result: login still rejected, and the error detail
