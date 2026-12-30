@@ -447,7 +447,7 @@ object LoginSchemeDetector {
             field.contains("password", true) &&
                 classifyKind(expr, text) == "password-expr"
         }
-        if (loginForm != null && formActionRaw != null &&
+        if (loginForm != null &&
             recipe.none { it.kind == RecipeFieldKind.USERNAME }
         ) {
             val formRecipe = loginForm.inputs.mapNotNull { (name, id, type) ->
@@ -1062,7 +1062,7 @@ object LoginSchemeDetector {
             "cgi", ".asp", "UserName", "PassWord", "Token", "Language",
             "txt_Username", "txt_Password",
         )
-        return Regex("""['"]([^'"]{1,200})['"]""").findAll(text)
+        return Regex("""['"]([^'"\n<>;]{1,200})['"]""").findAll(text)
             .map { it.groupValues[1] }
             .filter { lit -> keys.any { lit.contains(it, true) } }
             .map { redactLiteral(it) }
@@ -1071,7 +1071,8 @@ object LoginSchemeDetector {
 
     /** Mask digit runs (nonce) and cap length; keep structure. */
     fun redactLiteral(value: String): String =
-        value.replace(Regex("""\d{3,}"""), "###")
+        value.replace(Regex("""([?&][\w.]+=)[^'"&\s]+"""), "$1###")
+            .replace(Regex("""\d{3,}"""), "###")
             .let { if (it.length > 80) it.take(80) + "…len${it.length}" else it }
 
     /**
@@ -1096,6 +1097,9 @@ object LoginSchemeDetector {
         var out = code.replace(Regex("""['"][^'"]{25,}['"]""")) { match ->
             "'…len${match.value.length - 2}'"
         }
+        out = out.replace(
+            Regex("""([?&][\w.]+=)[^'"&\s]+"""), "$1###",
+        )
         out = out.replace(Regex("""\d{3,}"""), "###")
         return out.lines().map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -1111,8 +1115,9 @@ object LoginSchemeDetector {
         text: String,
     ): Pair<String, List<Pair<String, String>>>? {
         val assignments = Regex(
-            """(?:window\.)?location(?:\.href)?\s*=\s*([^;\n]{1,500})""" +
-                """|(?:window\.)?location\.replace\s*\(\s*([^;\n]{1,500}?)\)\s*;""",
+            """(?:window\.)?location(?:\.href)?\s*=\s*([^;]{1,800})""" +
+                """|(?:window\.)?location\.replace\s*\(\s*([^;]{1,800}?)\)\s*;""",
+            RegexOption.DOT_MATCHES_ALL,
         ).findAll(text)
         for (assign in assignments) {
             val expr = assign.groupValues[1].ifEmpty { assign.groupValues[2] }
