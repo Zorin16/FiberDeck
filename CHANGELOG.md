@@ -31,8 +31,7 @@ server/token), inline Send report after any failed action, and
 macfilter/ipincoming recipe summaries in diagnostics, and live
 log auto-upload to the user's Cloudflare Worker (toggle default on,
 debounced after actions + on background, validated internet only,
-retry queue, last-sent time) — endpoint is a single constant still
-awaiting the exact deployed URL, so uploads skip until it lands. Unconfirmed
+retry queue, last-sent time) at the deployed Worker endpoint. Unconfirmed
 until retest on the desktop device; activating MAC block will
 disconnect that device from Wi-Fi.
 

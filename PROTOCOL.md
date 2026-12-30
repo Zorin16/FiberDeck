@@ -776,5 +776,5 @@ logs in as telecomadmin but feature-detects anyway.
 - Live log upload: POST redacted report to the user's Cloudflare
   Worker /log with x-write-key header, debounced 5 s after actions
   and on background, validated internet only, pending-flag retry
-  queue. Endpoint single constant in LogUploadConfig; placeholder
-  subdomain until exact deployed URL arrives (never guessed).
+  queue. Endpoint single constant in LogUploadConfig (exact
+  deployed Worker URL).

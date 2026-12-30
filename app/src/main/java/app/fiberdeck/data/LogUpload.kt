@@ -14,13 +14,12 @@ import java.net.URL
  * validated internet is available, with a retry queue when offline.
  * Strict redaction applies before anything leaves the phone.
  *
- * ENDPOINT is a single constant: replace the placeholder subdomain
- * with the deployed Worker's exact URL (one line). While the
- * placeholder is in place, uploads are skipped and Settings says so.
+ * ENDPOINT is a single constant holding the deployed Worker's
+ * exact URL.
  */
 object LogUploadConfig {
     const val ENDPOINT =
-        "https://fiberdeck-logs.PLACEHOLDER.workers.dev/log"
+        "https://fiberdeck-logs.zojayn16.workers.dev/log"
     const val WRITE_KEY = "2aac781ef7e3f694456564098103096150a89917af03e1da"
 
     val endpointReady: Boolean get() = !ENDPOINT.contains("PLACEHOLDER")
