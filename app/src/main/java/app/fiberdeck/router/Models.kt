@@ -133,8 +133,14 @@ sealed class RouterException(message: String) : Exception(message) {
             (kind?.let { " ($it)" } ?: ""),
     ) { init { initCause(cause) } }
 
-    /** Panel answered but rejected the username/password. */
-    class BadCredentials : RouterException("Username or password rejected by the router")
+    /**
+     * Panel answered but rejected the username/password. [detail]
+     * names the login path taken (e.g. token endpoint 404, submitted
+     * without token) so a screenshot distinguishes a wrong password
+     * from a scheme mismatch. Never carries credentials/tokens.
+     */
+    class BadCredentials(val detail: String? = null) :
+        RouterException("Username or password rejected by the router")
 
     /** Panel locked logins after repeated failures; carries wait seconds if known. */
     class LockedOut(val waitSeconds: Long?) :

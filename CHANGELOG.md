@@ -4,6 +4,21 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.0.3] — 2026-12-30
+
+Decisive on-device evidence from v1.0.2: the token endpoint
+`/asp/GetRandCount.asp` returns HTTP 404 on the plain HG8245 — this
+old firmware has no token endpoint at all. Research (HG8010H-era
+panel source) shows the old login instead embeds a nonce in the
+login page (`GetRandCnt()`), builds a
+`Cookie=rid=<SHA-256 chain over nonce/username/md5(password)>:Language:english:id=-1`
+cookie in JavaScript, and navigates GET `/login.cgi`. FiberDeck now
+detects that scheme from the fetched login page and logs in exactly
+that way; a page-embedded token is used when present, and a token
+404 or token-less page submits the form without token fields rather
+than failing. Still exactly one credential attempt per tap. Router
+login remains to be confirmed on device.
+
 ## [1.0.2] — 2026-12-30
 
 Login resilience after the v1.0.1 on-device test: the panel answered

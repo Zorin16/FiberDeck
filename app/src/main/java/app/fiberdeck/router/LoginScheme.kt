@@ -13,6 +13,21 @@ import java.util.Base64
  */
 enum class PasswordTransform { BASE64, MD5_HEX, SHA256_HEX, PLAIN }
 
+/**
+ * Which login mechanism this firmware's page actually uses:
+ *  - [TOKEN_FORM]: newer panels — POST login.cgi with base64 PassWord
+ *    plus a one-time token from /asp/GetRandCount.asp.
+ *  - [COOKIE_RID]: old panels (plain HG8245 / HG8010H era, confirmed
+ *    on-device 2026-12-30: GetRandCount.asp returns HTTP 404) — the
+ *    login page embeds a nonce via `GetRandCnt()`, JS builds a
+ *    `Cookie=rid=<sha256 chain>:Language:<lang>:id=-1` cookie from
+ *    nonce + username + md5(password), then navigates GET /login.cgi.
+ *    No token endpoint exists and no form fields are posted.
+ *  - [NO_TOKEN_FORM]: page shows a credential form but no token
+ *    mechanism at all — submit the form without token fields.
+ */
+enum class LoginMode { TOKEN_FORM, COOKIE_RID, NO_TOKEN_FORM }
+
 data class LoginScheme(
     val transform: PasswordTransform = PasswordTransform.BASE64,
     val userField: String = "UserName",
@@ -24,6 +39,11 @@ data class LoginScheme(
     val tokenPath: String = "/asp/GetRandCount.asp",
     /** Page JS sets `Cookie=body:Language:<lang>:id=-1` before submit. */
     val preLoginCookie: Boolean = true,
+    val mode: LoginMode = LoginMode.TOKEN_FORM,
+    /** Nonce embedded in the page by `GetRandCnt()` (COOKIE_RID). */
+    val embeddedNonce: String? = null,
+    /** Token value embedded in a hidden field, if the page carries one. */
+    val embeddedToken: String? = null,
 ) {
     fun encodePassword(password: String): String = when (transform) {
         PasswordTransform.BASE64 ->
@@ -39,15 +59,33 @@ data class LoginScheme(
      * and some old CGI parsers never percent-decode `%3D`, which silently
      * corrupts the padded base64 and rejects a correct password.
      */
-    fun formBody(username: String, password: String, token: String): String =
-        listOf(
+    /** [token] null = this firmware has no token; omit the field. */
+    fun formBody(username: String, password: String, token: String?): String =
+        listOfNotNull(
             userField to username,
             passwordField to encodePassword(password),
             languageField to language,
-            tokenField to token,
+            token?.let { tokenField to it },
         ).joinToString("&") { (k, v) -> "${formEncode(k)}=${formEncode(v)}" }
 
     fun preLoginCookieValue(): String = "body:Language:$language:id=-1"
+
+    /**
+     * Old-panel login cookie, exactly as the page JS builds it:
+     * `rid=` + SHA256(cnt) + SHA256(username+cnt) +
+     * SHA256(SHA256(hex_md5(password))+cnt), then
+     * `:Language:<lang>:id=-1`. RndSecurityFormat() is SHA-256 hex.
+     */
+    fun ridCookieValue(username: String, password: String): String {
+        val cnt = embeddedNonce.orEmpty()
+        val rid = digestHex("SHA-256", cnt) +
+            digestHex("SHA-256", username + cnt) +
+            digestHex(
+                "SHA-256",
+                digestHex("SHA-256", digestHex("MD5", password)) + cnt,
+            )
+        return "rid=$rid:Language:$language:id=-1"
+    }
 
     private fun digestHex(algorithm: String, value: String): String =
         MessageDigest.getInstance(algorithm)
@@ -78,14 +116,27 @@ object LoginSchemeDetector {
             .toList()
 
     fun looksLikeLoginPage(html: String): Boolean =
-        html.contains("PassWord") &&
-            (html.contains("login.cgi") || html.contains("GetRandCount"))
+        (html.contains("PassWord") || html.contains("txt_Password") ||
+            html.contains("txt_Username")) &&
+            (html.contains("login.cgi") || html.contains("GetRandCount") ||
+                html.contains("GetRandCnt"))
 
     fun detect(pageHtml: String, scriptBodies: List<String> = emptyList()): LoginScheme {
         val text = (listOf(pageHtml) + scriptBodies).joinToString("\n")
         val language = Regex("""Var_DefaultLang\s*=\s*['"]([^'"]+)['"]""")
             .find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: Regex("""\bLanguage\s*=\s*['"]([a-zA-Z]+)['"]""")
+                .find(text)?.groupValues?.get(1)
             ?: "english"
+        val nonce = Regex(
+            """GetRandCnt\s*\(\s*\)\s*\{\s*return\s*['"]([^'"]+)['"]""",
+        ).find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+        val mode = when {
+            nonce != null && text.contains("RndSecurityFormat") &&
+                text.contains("rid=") -> LoginMode.COOKIE_RID
+            text.contains("GetRandCount") -> LoginMode.TOKEN_FORM
+            else -> LoginMode.NO_TOKEN_FORM
+        }
         return LoginScheme(
             transform = detectTransform(text),
             userField = addParameterField(text, "UserName") ?: "UserName",
@@ -101,6 +152,9 @@ object LoginSchemeDetector {
             // the browser does — so it stays on unless the page proves a
             // different cookie scheme.
             preLoginCookie = true,
+            mode = mode,
+            embeddedNonce = nonce,
+            embeddedToken = embeddedToken(text),
         )
     }
 
@@ -138,6 +192,17 @@ object LoginSchemeDetector {
             """(?:addParameter|setParameter)\s*\(\s*['"](${Regex.escape(expected)})['"]""",
             RegexOption.IGNORE_CASE,
         ).find(text)?.groupValues?.get(1)
+
+    /** Hidden token field with a real value baked into the page. */
+    private fun embeddedToken(text: String): String? =
+        Regex(
+            """<input[^>]+(?:name|id)\s*=\s*["'][^"']*[Tt]oken[^"']*["'][^>]*>""",
+        ).findAll(text)
+            .mapNotNull { tag ->
+                Regex("""value\s*=\s*["']([^"']+)["']""")
+                    .find(tag.value)?.groupValues?.get(1)?.trim()
+            }
+            .firstOrNull { it.length >= 8 && !it.contains('<') }
 
     private fun tokenField(text: String): String =
         Regex(

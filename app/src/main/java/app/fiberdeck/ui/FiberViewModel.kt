@@ -1594,7 +1594,9 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                     "because the router locks logins after repeated failures."
             } else {
                 "Username or password rejected by the router. Check both and " +
-                    "try once more; repeated wrong attempts lock the login."
+                    "try once more; repeated wrong attempts lock the login." +
+                    (e.detail?.let { " ($it — send a screenshot of this message.)" }
+                        ?: "")
             }
         is RouterException.LockedOut ->
             e.waitSeconds?.let {

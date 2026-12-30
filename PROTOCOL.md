@@ -500,3 +500,21 @@ logs in as telecomadmin but feature-detects anyway.
   plain HG8245 and its constructor/field order, ping binary presence,
   biometric prompt behaviour, widget/tile rendering, OTA against the
   real repo once Batch 5 publishes it.
+
+## On-device login evidence (2026-12-30, plain HG8245)
+
+- v1.0.0 direct token+POST: credentials "rejected" (same credentials
+  work in browser). v1.0.2 stage diagnostics: **token stage HTTP
+  404** — `/asp/GetRandCount.asp` does not exist on this firmware;
+  the credential POST was never sent in v1.0.2.
+- Old-panel scheme (HG8010H-era source, Marco d'Itri GPON talks):
+  login page embeds `GetRandCnt()` nonce; JS sets
+  `Cookie=rid=SHA256(cnt)+SHA256(username+cnt)+SHA256(SHA256(hex_md5(password))+cnt):Language:english:id=-1;path=/`
+  (RndSecurityFormat = SHA-256 hex), then
+  `window.location.replace('/login.cgi')` — a GET with only that
+  cookie, no form fields, no token endpoint.
+- v1.0.3 detects this from the fetched page (nonce + RndSecurityFormat
+  + rid=) and replicates it; page-embedded token used if present;
+  token-endpoint 404 / token-less page submits without token fields.
+  Exactly one credential attempt per Connect tap in every mode.
+  Login still unconfirmed until user retest of v1.0.3.

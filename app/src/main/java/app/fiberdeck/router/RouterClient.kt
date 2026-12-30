@@ -89,9 +89,28 @@ class RouterClient(
         // Detection used throwaway connections; token + login get a
         // fresh socket of their own (token may be connection-bound).
         http.close()
+        if (scheme.mode == LoginMode.COOKIE_RID) {
+            loginCookieRid(scheme, loginPagePath)
+            return
+        }
         // Stage 2: one-time token. Non-credential, so one retry after a
-        // short delay on a fresh connection is safe.
-        val token = fetchLoginToken(scheme, loginPagePath)
+        // short delay on a fresh connection is safe. A page-embedded
+        // token needs no fetch; a page with no token mechanism (or a
+        // token endpoint answering 404, as the plain HG8245 does)
+        // submits without token fields instead of failing here.
+        var tokenDetail: String? = null
+        val token: String? = when {
+            scheme.embeddedToken != null -> scheme.embeddedToken
+            scheme.mode == LoginMode.NO_TOKEN_FORM -> {
+                tokenDetail = "no token on login page, submitted without token"
+                null
+            }
+            else -> fetchLoginToken(scheme, loginPagePath).also {
+                if (it == null) {
+                    tokenDetail = "token endpoint HTTP 404, submitted without token"
+                }
+            }
+        }
         // Captured browser logins carry the pre-login cookie only on
         // the login POST, not on the token fetch.
         if (scheme.preLoginCookie &&
@@ -119,20 +138,55 @@ class RouterClient(
                 host, e, stage = "login submit", kind = failureKind(e),
             )
         }
+        finishLogin(response, tokenDetail)
+    }
+
+    /**
+     * Old-panel login: set the rid cookie the page JS would set, then
+     * navigate GET login.cgi exactly once (window.location.replace).
+     */
+    private fun loginCookieRid(scheme: LoginScheme, loginPagePath: String) {
+        http.setCookie("Cookie", scheme.ridCookieValue(username, password))
+        if (loginPacingMs > 0) Thread.sleep(loginPacingMs)
+        val response = try {
+            http.request(
+                method = "GET",
+                path = scheme.loginPath,
+                headers = panelHeaders(refererPath = loginPagePath),
+                retryOnStaleConnection = false,
+                readTimeoutMs = 10_000,
+            )
+        } catch (e: IOException) {
+            throw RouterException.Unreachable(
+                host, e, stage = "login submit", kind = failureKind(e),
+            )
+        }
+        finishLogin(response, "old-panel cookie login")
+    }
+
+    private fun finishLogin(response: HttpResponse, detail: String?) {
         val sid = http.cookieHeader()?.contains("sid=") == true
         val body = response.body
         val location = response.header("Location").orEmpty()
         when {
             sid || body.contains("index.asp") ||
-                location.contains("index.asp") -> loggedIn = true
+                location.contains("index.asp") ||
+                body.contains("<frameset", ignoreCase = true) ->
+                loggedIn = true
             else -> {
                 parseLockout(body)?.let { throw it }
-                throw RouterException.BadCredentials()
+                throw RouterException.BadCredentials(detail)
             }
         }
     }
 
-    private fun fetchLoginToken(scheme: LoginScheme, loginPagePath: String): String {
+    /**
+     * Null when the token endpoint answers 404: this firmware has no
+     * token mechanism (plain HG8245, on-device evidence 2026-12-30),
+     * so the caller submits without token fields. Other failures
+     * still name the token stage and never submit.
+     */
+    private fun fetchLoginToken(scheme: LoginScheme, loginPagePath: String): String? {
         var lastError: IOException? = null
         repeat(2) { attempt ->
             try {
@@ -147,6 +201,7 @@ class RouterClient(
                     retryOnStaleConnection = false,
                     readTimeoutMs = 8_000,
                 )
+                if (tokenResponse.code == 404) return null
                 if (tokenResponse.code !in 200..299) {
                     throw RouterException.Unreachable(
                         host, stage = "token",
