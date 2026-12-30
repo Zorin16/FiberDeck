@@ -160,6 +160,7 @@ object Parsers {
             "innerHTML", "this.", "var ", "return ",
         )
         if (codeMarkers.any { value.contains(it) }) return null
+        if (value.startsWith("+") || value.endsWith("+")) return null
         if (value.any { it == '<' || it == '>' || it == '{' || it == '}' || it == ';' }) {
             return null
         }

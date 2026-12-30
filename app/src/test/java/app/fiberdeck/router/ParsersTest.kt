@@ -153,7 +153,7 @@ class ParsersTest {
             <a href="../status/deviceinfo.asp">Device</a>
             <script>var m = ['/html/wlan/wlanbasic.asp','html/security/ipoutgoing.asp'];</script>
         """.trimIndent()
-        val links = Parsers.harvestAspPaths(menu, "/html/menu.asp")
+        val links = Parsers.harvestAspPaths(menu, "/html/frame/menu.asp")
         assertEquals(true, links.contains("/html/status/deviceinfo.asp"))
         assertEquals(true, links.contains("/html/wlan/wlanbasic.asp"))
         assertEquals(true, links.contains("/html/security/ipoutgoing.asp"))
