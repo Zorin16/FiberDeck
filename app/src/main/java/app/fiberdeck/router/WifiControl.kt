@@ -551,6 +551,68 @@ object WifiControl {
         )
     }
 
+    /**
+     * Read-only WLAN state from the status page (confirmed V1R006:
+     * /html/status/wlaninfo.asp, stWlan(domain,enable,name,ssid,
+     * BeaconType,BasicEncrypt,BasicAuth,WPAEncrypt,WPAAuth,
+     * IEEE11iEncrypt,IEEE11iAuth,WPAand11iEncrypt,WPAand11iAuth,
+     * Channel)). SSIDs carry no domain, so the UI shows them
+     * read-only; edits still require the menu-discovered config
+     * page. Password is not on this page — QR stays honest about it.
+     */
+    fun parseWlanStatus(path: String, html: String): WlanState? {
+        val page = PanelWrite.parsePage(path, html)
+        val ssids = page.rows
+            .filter { it.constructor.contains("stWlan", true) }
+            .mapIndexedNotNull { order, row ->
+                val index = ssidIndexOfDomain(row.domain) ?: (order + 1)
+                val name = rowValue(row, "ssid", "SSID", "SSIDName")
+                    ?.takeIf { it.isNotBlank() && it != "--" }
+                val enabled = DeviceControlParse.parseBool(
+                    rowValue(row, "enable", "Enable"),
+                )
+                if (name == null && enabled == null) {
+                    null
+                } else {
+                    SsidConfig(
+                        index = index,
+                        domain = null, // status page: read-only
+                        enabled = enabled,
+                        name = name,
+                        broadcast = null,
+                        beaconType = rowValue(row, "BeaconType"),
+                        authMode = rowValue(
+                            row, "IEEE11iAuth", "WPAAuth", "BasicAuth",
+                        ),
+                        encryption = rowValue(
+                            row, "IEEE11iEncrypt", "WPAEncrypt", "BasicEncrypt",
+                        ),
+                        password = null,
+                        passwordDomain = null,
+                        channel = rowValue(row, "Channel")?.toIntOrNull()
+                            ?.takeIf { it in 1..14 },
+                        autoChannel = null,
+                        fields = row.fields,
+                    )
+                }
+            }
+            .distinctBy { it.index }
+            .sortedBy { it.index }
+        if (ssids.isEmpty()) return null
+        return WlanState(
+            basicPagePath = path,
+            advancedPagePath = null,
+            radioEnabled = ssids.any { it.enabled == true }
+                .takeIf { ssids.any { s -> s.enabled != null } },
+            ssids = ssids,
+            channel = ssids.firstOrNull()?.channel,
+            autoChannel = null,
+            txPower = null,
+            mode = null,
+            width = null,
+        )
+    }
+
     // ---- write plans ---------------------------------------------------------------
 
     private fun unavailableFields(what: String): PlanResult.Unavailable =

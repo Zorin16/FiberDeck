@@ -1046,6 +1046,20 @@ class RouterClient(
         if (!loggedIn) return@withLock
         if (discoveredPages.isEmpty()) discoveredPages = discoverPages()
         val families = linkedMapOf(
+            "menu array" to listOf(
+                "getMenuArray", "/js/asp/getMenuArray.asp",
+            ),
+            "WAN common scripts" to listOf(
+                "wan_list", "/common/wan_list.asp",
+                "/common/wan_address_acquire.asp", "/common/ont_state.asp",
+                "/common/wan_ipv6_state.asp", "/common/feature_info.asp",
+            ),
+            "WLAN status" to listOf(
+                "wlaninfo", "/html/status/wlaninfo.asp",
+            ),
+            "MAC filter" to listOf(
+                "macfilter", "/html/security/macfilter.asp",
+            ),
             "WLAN basic" to listOf(
                 "wlanbasic", "/html/bbsp/wlanbasic/wlanbasic.asp",
                 "/html/amp/wlanbasic/wlanbasic.asp",
@@ -1099,7 +1113,8 @@ class RouterClient(
                 recordProbe(feature, path, response.body, response.code)
                 if (response.code in 200..299 && response.body.isNotBlank()) {
                     identifiedPages.putIfAbsent(feature, path)
-                    break
+                    // Common WAN scripts: probe every one, shapes matter.
+                    if (!feature.contains("common")) break
                 }
             }
         }
@@ -1287,6 +1302,9 @@ class RouterClient(
         val visited = mutableSetOf<String>()
         val queue = ArrayDeque<Pair<String, Int>>()
         listOf(
+            // The menu tree itself (confirmed V1R006): every feature
+            // page path lives in this array, not in guessed candidates.
+            "/js/asp/getMenuArray.asp",
             "/index.asp", "/html/index.asp", "/frame.asp",
             "/html/frame.asp", "/menu.asp", "/html/menu.asp",
             "/top.asp", "/html/top.asp", "/left.asp", "/html/left.asp",
@@ -1344,7 +1362,12 @@ class RouterClient(
             }
             // One good frameset walk is enough; do not burn the old
             // single-threaded server on every seed once pages are known.
-            if (found.size >= 8 && depth == 0 && frames.isEmpty()) break
+            // Never stop before the menu array itself was fetched.
+            if (found.size >= 8 && depth == 0 && frames.isEmpty() &&
+                "/js/asp/getMenuArray.asp" in visited
+            ) {
+                break
+            }
         }
         identifyFeaturePages(found)
         return found.toList()
@@ -1354,7 +1377,8 @@ class RouterClient(
         listOf(
             "menu", "frame", "nav", "top", "left", "index", "main",
             "tree", "home", "status", "advanced", "system", "security",
-            "wlan", "lan", "wan",
+            "wlan", "lan", "wan", "dhcp", "filter", "management",
+            "account", "password", "reset", "amp", "bbsp", "ssmp",
         ).any { path.contains(it, ignoreCase = true) }
 
     /** Maps discovered paths to features by path keywords. */
@@ -1364,17 +1388,26 @@ class RouterClient(
             "WAN information" to listOf("waninfo"),
             "optical information" to listOf("opticinfo", "opticalinfo"),
             "connected devices" to listOf("userdevinfo", "lanuserinfo"),
-            "wifi basic" to listOf("wlanbasic", "wlanconfig", "basicwlan"),
-            "wifi advanced" to listOf("wlanadvanced", "advancedwlan"),
+            "wifi basic" to listOf(
+                "wlanbasic", "wlanconfig", "basicwlan", "wlancfg",
+                "wificonfig", "ssidconfig", "wlan/basic",
+            ),
+            "wifi advanced" to listOf("wlanadvanced", "advancedwlan", "wlanadv"),
             "wifi security" to listOf("wlansecurity", "securitywlan"),
+            "wifi status" to listOf("wlaninfo"),
             "mac filter" to listOf("wlanmacfilter", "macfilter"),
             "ip filter" to listOf("ipoutgoing", "ipfilter", "ipincoming"),
-            "dhcp static" to listOf("dhcpstatic"),
-            "dhcp server" to listOf("dhcpserver", "lanhostconfig"),
+            "dhcp static" to listOf("dhcpstatic", "staticaddress"),
+            "dhcp server" to listOf("dhcpserver", "lanhostconfig", "dhcp"),
+            "lan" to listOf("lanhost", "lanconfig", "laninfo"),
             "parental" to listOf("parentalcontrol", "urlfilter"),
             "reboot" to listOf("reset", "reboot", "restart"),
-            "modify password" to listOf("modifypassword", "changepassword"),
-            "traffic" to listOf("traffic", "statistics", "ethinfo", "poninfo"),
+            "modify password" to listOf(
+                "modifypassword", "changepassword", "account",
+            ),
+            "traffic" to listOf(
+                "traffic", "statistics", "ethinfo", "poninfo", "wlaninfo",
+            ),
         )
         for ((feature, keywords) in rules) {
             if (identifiedPages.containsKey(feature)) continue
@@ -1509,6 +1542,8 @@ class RouterClient(
             props.forEach { (k, v) -> merged.putIfAbsent(k, v) }
         }
         val labels = Parsers.labelValues(body)
+        // V1R006 deviceinfo vars: cpuUsed, memUsed, dev_uptime.
+        val vars = Parsers.varAssignments(body)
         val allArgs = records.flatMap { it.args }
         val ontSn = Regex("""OntSN\s*=\s*['"]([^'"]+)['"]""")
             .find(body)?.groupValues?.get(1)
@@ -1548,14 +1583,16 @@ class RouterClient(
                 ?: labels.find("hardware version")?.let { Parsers.cleanValue(it) },
             softwareVersion = software,
             cpuUsagePercent = Parsers.parseInt(
-                pick("CPUUsage", "CpuUsage", "CPU") ?: labels.find("cpu usage", "cpu"),
+                pick("CPUUsage", "CpuUsage", "CPU") ?: vars["cpuUsed"]
+                    ?: labels.find("cpu usage", "cpu"),
             )?.takeIf { it in 0..100 },
             memoryUsagePercent = Parsers.parseInt(
-                pick("MemoryUsage", "MemUsage", "Memory")
+                pick("MemoryUsage", "MemUsage", "Memory") ?: vars["memUsed"]
                     ?: labels.find("memory usage", "memory"),
             )?.takeIf { it in 0..100 },
             uptimeSeconds = Parsers.parseDurationSeconds(
                 pick("UpTime", "Uptime", "RunningTime", "DeviceUpTime")
+                    ?: vars["dev_uptime"] ?: vars["uptime"]
                     ?: labels.find("uptime", "running time"),
             ),
             ontRegistrationStatus = pick(
@@ -1587,14 +1624,27 @@ class RouterClient(
         ),
     ) { body -> parseWan(body + externalScriptBodies(body, "/html/status/waninfo.asp")) }
 
-    /** Bodies of non-library external scripts a page references. */
+    /**
+     * Bodies of external scripts a page references. On V1R006 the WAN
+     * data itself lives in /common/*.asp script includes
+     * (wan_list.asp, wan_address_acquire.asp, ont_state.asp, …), so
+     * .asp includes are fetched too, not just .js. Each is recorded
+     * in diagnostics by shape only.
+     */
     private fun externalScriptBodies(body: String, basePath: String): String =
         Parsers.scriptSources(body, basePath)
-            .filter { it.endsWith(".js", true) && !it.contains("jquery", true) }
-            .take(4)
+            .filter {
+                (it.endsWith(".js", true) || it.endsWith(".asp", true)) &&
+                    !it.contains("jquery", true)
+            }
+            .sortedByDescending { it.contains("/common/", true) }
+            .take(8)
             .joinToString("\n") { script ->
-                runCatching { fetch(script) }.getOrNull()
-                    ?.takeIf { it.code in 200..299 }?.body ?: ""
+                val response = runCatching { fetch(script) }.getOrNull()
+                if (response != null) {
+                    recordProbe("common script", script, response.body, response.code)
+                }
+                response?.takeIf { it.code in 200..299 }?.body ?: ""
             }
 
     internal fun parseWan(body: String): List<WanConnection>? {
@@ -1677,7 +1727,33 @@ class RouterClient(
             }
         }
         if (connections.isNotEmpty()) {
-            return connections.distinctBy {
+            // Enrich from every other WAN-ish record/property set in
+            // the page + /common script bodies (wan_list.asp carries
+            // IP/gateway/DNS/VLAN/uptime/bytes; dhcpmainst only proved
+            // the connection is up). Non-null fields win; nothing is
+            // invented.
+            val extras = mutableListOf<WanConnection>()
+            for ((_, props) in Parsers.propertyAssignments(body)) {
+                wanFromFields(props)?.let { extras += it }
+            }
+            for (record in Parsers.jsRecords(body)) {
+                wanFromFields(record.fields)?.let { extras += it }
+            }
+            val vars = Parsers.varAssignments(body)
+            val dnsFromVars = listOf("MainDnss", "MainDns", "DNSServers", "DnsServers")
+                .firstNotNullOfOrNull { vars[it] }
+                ?.let {
+                    Regex("""(\d{1,3}\.){3}\d{1,3}""").findAll(it)
+                        .map { m -> m.value }.distinct().toList()
+                }.orEmpty()
+            return connections.map { base ->
+                var merged = base
+                for (extra in extras) merged = mergeWan(merged, extra)
+                if (merged.dnsServers.isEmpty() && dnsFromVars.isNotEmpty()) {
+                    merged = merged.copy(dnsServers = dnsFromVars)
+                }
+                merged
+            }.distinctBy {
                 listOf(it.name, it.ipAddress, it.status).joinToString("|")
             }
         }
@@ -1716,6 +1792,25 @@ class RouterClient(
         )
     }
 
+    /** Fills null fields of [base] from [extra]; base values win. */
+    private fun mergeWan(base: WanConnection, extra: WanConnection): WanConnection =
+        base.copy(
+            name = base.name ?: extra.name,
+            serviceType = base.serviceType ?: extra.serviceType,
+            status = base.status ?: extra.status,
+            ipAddress = base.ipAddress ?: extra.ipAddress,
+            subnetMask = base.subnetMask ?: extra.subnetMask,
+            gateway = base.gateway ?: extra.gateway,
+            dnsServers = base.dnsServers.ifEmpty { extra.dnsServers },
+            vlanId = base.vlanId ?: extra.vlanId,
+            ipMode = base.ipMode ?: extra.ipMode,
+            uptimeSeconds = base.uptimeSeconds ?: extra.uptimeSeconds,
+            bytesSent = base.bytesSent ?: extra.bytesSent,
+            bytesReceived = base.bytesReceived ?: extra.bytesReceived,
+            packetsSent = base.packetsSent ?: extra.packetsSent,
+            packetsReceived = base.packetsReceived ?: extra.packetsReceived,
+        )
+
     /** WAN mapping from a field map (record fields or CurrentWan props). */
     private fun wanFromFields(fields: Map<String, String>): WanConnection? {
         fun pick(vararg names: String): String? = fields.pick(*names)
@@ -1727,15 +1822,16 @@ class RouterClient(
             }
         val ip = pick(
             "IPv4IPAddress", "IPAddress", "IPAddr", "IPv4Address", "Address",
+            "ExternalIPAddress", "WanIPAddress", "IPv4Addr",
         )?.let { Parsers.findIpv4(it) }
         val name = pick("WanName", "Name", "ConnectionName", "ServiceName")
             ?.takeUnless { Parsers.findIpv4(it) == it }
         if (status == null && ip == null && name == null) return null
         val dnsRaw = listOfNotNull(
-            pick("DNSServers", "DnsServers", "DNS", "PrimaryDNS", "DnsServer"),
-            pick("SecondaryDNS", "DnsServer2"),
+            pick("DNSServers", "DnsServers", "DNS", "PrimaryDNS", "DnsServer", "DNSServer1", "MainPriDNS"),
+            pick("SecondaryDNS", "DnsServer2", "DNSServer2", "MainSecDNS"),
         ).joinToString(",")
-        val vlan = pick("VLANID", "VlanId", "VLAN", "VID")
+        val vlan = pick("VLANID", "VlanId", "VLAN", "VID", "X_HW_VLAN", "VlanIDMark")
         val priority = pick("Priority", "VLANPriority", "PBit")
         return WanConnection(
             name = name,
@@ -1767,7 +1863,7 @@ class RouterClient(
                 "IPAcquisition", "Mode",
             )?.takeUnless { Parsers.findIpv4(it) == it },
             uptimeSeconds = Parsers.parseDurationSeconds(
-                pick("Uptime", "UpTime", "ConnectedTime", "Duration", "OnlineTime"),
+                pick("Uptime", "UpTime", "ConnectedTime", "Duration", "OnlineTime", "ConnectionUpTime"),
             ),
             bytesSent = Parsers.parseLong(
                 pick("BytesSent", "TxBytes", "SentBytes", "TotalBytesSent"),

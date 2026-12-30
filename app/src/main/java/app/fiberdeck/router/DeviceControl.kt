@@ -220,6 +220,14 @@ object DeviceControlParse {
             page.rows.any { it.domain?.contains("MacFilter", true) == true } ||
             page.actions.any { it.xPath?.contains("MacFilter", true) == true }
         if (!mentionsMacFilter) return false
+        // Confirmed V1R006: /html/security/macfilter.asp with
+        // stMacFilter(domain,MACAddress) rows is this firmware's MAC
+        // filter page (title may be Chinese, no WLAN wording).
+        if (page.path.endsWith("macfilter.asp", true) &&
+            page.rows.any { it.constructor.contains("stMacFilter", true) }
+        ) {
+            return true
+        }
         val wlanish = text.contains("WLAN", true) || text.contains("Wi-Fi", true) ||
             text.contains("SSID", true) ||
             page.rows.any {

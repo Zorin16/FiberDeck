@@ -695,3 +695,26 @@ logs in as telecomadmin but feature-detects anyway.
 - `/html/status/waninfo.asp`: `dhcpmainst(domain,enable,_)`, `PONPackageInfo(_,PacketsSent,PacketsReceived)`, `stLanHostInfo(domain,ipaddr,subnetmask)`; no CurrentWan constructor in probes.
 - `/html/status/userdevinfo.asp`: `USERDevice(Domain,IpAddr,MacAddr,Port,IpType,DevType,DevStatus,PortType,Time,HostName)`, `DHCPLeaseTime(Domain,IPAddress,MACAddress,LeaseTimeRemaining)`.
 - `/index.asp` frameset walk found only `/refresh.asp` in v1.2.0; v1.3.0 also handles unquoted attributes and external menu scripts.
+### V1R006 confirmed additions (2026-12-30 device diagnostics)
+
+- Menu tree: `/js/asp/getMenuArray.asp` carries every feature page
+  path; harvest it after login instead of guessing config paths
+  (all wlanbasic/wlanadvanced/dhcpstatic/dhcpserver/parental/
+  modifypassword guesses 404 on this firmware).
+- WAN data lives in waninfo.asp's `/common/*.asp` script includes
+  (`wan_list.asp`, `wan_address_acquire.asp`, `ont_state.asp`,
+  `wan_ipv6_state.asp`, `feature_info.asp`,
+  `wan_prefix_acquire.asp`); `MainDnss` is a JS array var.
+- WLAN status `/html/status/wlaninfo.asp`:
+  `stWlan(domain,enable,name,ssid,BeaconType,BasicEncrypt,BasicAuth,
+  WPAEncrypt,WPAAuth,IEEE11iEncrypt,IEEE11iAuth,WPAand11iEncrypt,
+  WPAand11iAuth,Channel)`, `stPacketInfo(domain,totalBytesSent,
+  totalPacketsSent,totalBytesReceived,totalPacketsReceived)`,
+  `stAssociatedDevice(domain,MAC)`. No password on this page.
+- MAC filter `/html/security/macfilter.asp`:
+  `stMacFilter(domain,MACAddress)`. IP incoming filter
+  `/html/security/ipincoming.asp`: `stPortFilter`, `stFilterIn`.
+  Reboot `/html/management/reset.asp` (webSubmitForm).
+- Eth `/html/status/ethinfo.asp`:
+  `LANStats(domain,txPackets,txBytes,rxPackets,rxBytes)`, `GEInfo`,
+  `DHCPInfo`. Device info vars: `cpuUsed`, `memUsed`, `dev_uptime`.

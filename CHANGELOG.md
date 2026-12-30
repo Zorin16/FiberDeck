@@ -4,6 +4,34 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.4.0] — 2026-12-30
+
+v1.3.0 device test confirmed: Internet up, Fiber Rx -18.12 dBm
+healthy, Tx/voltage/bias/temperature, packet counters, model and
+ONT ONLINE all real. Still missing were Wi-Fi settings, WAN
+IP/gateway/DNS/mask/VLAN/uptime/data, and the hero subtitle
+contradicted "Internet is up". v1.4.0 wires everything the decisive
+diagnostics revealed, in one release. Menu: discovery now fetches
+/js/asp/getMenuArray.asp first and harvests every menu path, so
+WLAN/DHCP/LAN/security/management config pages come from the
+router's own menu instead of guessed candidates. WAN: the
+/common/*.asp script includes of waninfo.asp (wan_list,
+wan_address_acquire, ont_state, …) are fetched and parsed, and
+their IP/gateway/DNS/VLAN/uptime/byte fields enrich the
+dhcpmainst connection; MainDnss arrays parse as DNS. Wi-Fi: the
+confirmed /html/status/wlaninfo.asp stWlan rows now render SSID,
+enable, channel and security read-only even before the config
+page is identified (edits still require the menu config page;
+password is not on the status page, so QR says so honestly).
+Traffic: stPacketInfo byte counters and LANStats parse for live
+bandwidth and totals. Block: /html/security/macfilter.asp with
+stMacFilter rows is identified as this firmware's MAC filter;
+IP-incoming filter and reboot pages were already identified and
+their write paths unchanged (read-back verified, never resent).
+Device info: cpuUsed/memUsed/dev_uptime vars parse. Diagnostics:
+menu paths, common-script shapes and all feature families in one
+redacted report. Login untouched, exactly one credential attempt.
+
 ## [1.3.0] — 2026-12-30
 
 v1.2.0 device test: model HG8245, hardware/software versions, ONT

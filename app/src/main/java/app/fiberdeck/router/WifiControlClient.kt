@@ -199,7 +199,28 @@ suspend fun RouterClient.loadWifiState(): WifiLoadState =
         val basic = session.findWlanBasicPage()
         val advanced = session.findWlanAdvancedPage()
         val parental = session.findParentalPage()
-        val wlan: PageResult<WlanState> = if (basic.page == null && advanced.page == null) {
+        // Read-only status fallback (confirmed V1R006 wlaninfo.asp):
+        // SSID/enable/channel/security display even when the config
+        // page has not been identified in the menu yet.
+        val statusState = if (basic.page == null && advanced.page == null) {
+            session.candidatesFor(
+                listOf("wlaninfo"),
+                listOf("/html/status/wlaninfo.asp"),
+            ).firstNotNullOfOrNull { path ->
+                val (code, body) = runCatching { session.fetchRaw(path) }
+                    .getOrNull() ?: return@firstNotNullOfOrNull null
+                if (code !in 200..299) {
+                    null
+                } else {
+                    WifiControl.parseWlanStatus(path, body)
+                }
+            }
+        } else {
+            null
+        }
+        val wlan: PageResult<WlanState> = if (statusState != null) {
+            PageResult.Ok(statusState)
+        } else if (basic.page == null && advanced.page == null) {
             PageResult.Unavailable(
                 basic.unavailableReason
                     ?: "This firmware does not expose WLAN settings pages " +

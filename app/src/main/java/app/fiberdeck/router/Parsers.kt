@@ -335,6 +335,36 @@ object Parsers {
         return result
     }
 
+    /**
+     * Plain variable assignments: `var cpuUsed = '12';`, `memUsed = 34;`,
+     * `var MainDnss = new Array('1.1.1.1','8.8.8.8');` (array values are
+     * joined with commas). Old-panel status pages carry CPU/memory/
+     * uptime and DNS lists this way (deviceinfo/waninfo vars).
+     */
+    fun varAssignments(html: String): Map<String, String> {
+        val result = LinkedHashMap<String, String>()
+        Regex(
+            """\b(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*'([^']*)'\s*;""",
+        ).findAll(html).forEach { result.putIfAbsent(it.groupValues[1], it.groupValues[2]) }
+        Regex(
+            """\b(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*"([^"]*)"\s*;""",
+        ).findAll(html).forEach { result.putIfAbsent(it.groupValues[1], it.groupValues[2]) }
+        Regex(
+            """\b(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*(-?\d+(?:\.\d+)?)\s*;""",
+        ).findAll(html).forEach { result.putIfAbsent(it.groupValues[1], it.groupValues[2]) }
+        Regex(
+            """\b(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+Array|\[)\s*\(([^)]*)\)""",
+        ).findAll(html).forEach { match ->
+            val values = splitArgs(match.groupValues[2])
+                .map { it.trim().trim('\'', '"') }
+                .filter { it.isNotEmpty() && it != "null" }
+            if (values.isNotEmpty()) {
+                result.putIfAbsent(match.groupValues[1], values.joinToString(","))
+            }
+        }
+        return result
+    }
+
     fun Map<String, String>.find(vararg labelParts: String): String? {
         for (part in labelParts) {
             entries.firstOrNull { it.key.contains(part.lowercase()) }?.let { return it.value }

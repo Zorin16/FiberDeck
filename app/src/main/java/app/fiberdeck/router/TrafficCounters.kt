@@ -99,7 +99,7 @@ object TrafficCounters {
     private val knownCounterConstructors = listOf(
         "waninfostats", "stpacketinfo", "packetinfo", "wanstats",
         "stwanstats", "trafficstats", "sttraffic", "ethstats",
-        "wlanstats", "stethinfo", "stwlaninfo",
+        "wlanstats", "stethinfo", "stwlaninfo", "lanstats", "ststats",
     )
 
     /**

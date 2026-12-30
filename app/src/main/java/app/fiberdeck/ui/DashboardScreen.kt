@@ -196,6 +196,7 @@ private fun InternetHero(snapshot: RouterSnapshot, host: String) {
                     Text(
                         when {
                             wan?.ipAddress != null -> "WAN IP ${wan.ipAddress} · panel $host"
+                            connected -> "WAN connected · panel $host"
                             wanKnown -> "Panel $host answered; no connected WAN reported"
                             else -> "Connected to panel $host; WAN page not readable yet"
                         },

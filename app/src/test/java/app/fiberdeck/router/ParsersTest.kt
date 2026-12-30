@@ -277,6 +277,137 @@ class ParsersTest {
     }
 
     @Test
+    fun `menu array paths harvest`() {
+        val menu = """
+            var menuArray = new Array(
+              new Array("WLAN","html/amp/wlanbasic/wlanbasic.asp"),
+              new Array("DHCP","/html/lan/dhcpserver.asp"),
+              new Array("MAC","html/security/macfilter.asp"));
+        """.trimIndent()
+        val paths = Parsers.harvestAspPaths(menu, "/js/asp/getMenuArray.asp")
+        assertEquals(true, paths.contains("/html/amp/wlanbasic/wlanbasic.asp"))
+        assertEquals(true, paths.contains("/html/lan/dhcpserver.asp"))
+        assertEquals(true, paths.contains("/html/security/macfilter.asp"))
+    }
+
+    @Test
+    fun `wan common script enriches dhcpmainst connection`() {
+        val html = """
+            <script>
+            function dhcpmainst(domain,enable,x)
+            { this.domain=domain; this.enable=enable; }
+            function stWanInfo(domain,Name,Status,IPv4IPAddress,SubnetMask,
+              DefaultGateway,VLANID,ConnectionUpTime,BytesSent,BytesReceived)
+            { this.domain=domain; this.Name=Name; this.Status=Status;
+              this.IPv4IPAddress=IPv4IPAddress; this.SubnetMask=SubnetMask;
+              this.DefaultGateway=DefaultGateway; this.VLANID=VLANID;
+              this.ConnectionUpTime=ConnectionUpTime;
+              this.BytesSent=BytesSent; this.BytesReceived=BytesReceived; }
+            var a = new dhcpmainst("x.INTERNET_R_VID_100","1","");
+            var w = new stWanInfo("x","1_INTERNET_R_VID_100","Connected",
+              "10.20.30.40","255.255.255.0","10.20.30.1","100","7200",
+              "123456789","987654321");
+            var MainDnss = new Array("8.8.8.8","1.1.1.1");
+            </script>
+        """.trimIndent()
+        val wan = RouterClient("192.168.100.1", "u", "p").parseWan(html)!!
+        val internet = wan.first { it.isConnected }
+        assertEquals("10.20.30.40", internet.ipAddress)
+        assertEquals("10.20.30.1", internet.gateway)
+        assertEquals("255.255.255.0", internet.subnetMask)
+        assertEquals("100", internet.vlanId)
+        assertEquals(7200L, internet.uptimeSeconds)
+        assertEquals(123456789L, internet.bytesSent)
+        assertEquals(listOf("8.8.8.8", "1.1.1.1"), internet.dnsServers)
+    }
+
+    @Test
+    fun `var assignments cpu mem uptime dns`() {
+        val vars = Parsers.varAssignments(
+            "var cpuUsed = '17'; var memUsed = 42; " +
+                "var dev_uptime = '90061'; " +
+                "var MainDnss = new Array('8.8.8.8','1.1.1.1');",
+        )
+        assertEquals("17", vars["cpuUsed"])
+        assertEquals("42", vars["memUsed"])
+        assertEquals("90061", vars["dev_uptime"])
+        assertEquals("8.8.8.8,1.1.1.1", vars["MainDnss"])
+    }
+
+    @Test
+    fun `stWlan status page parses read only ssid`() {
+        val html = """
+            <script>
+            function stWlan(domain,enable,name,ssid,BeaconType,BasicEncrypt,
+              BasicAuth,WPAEncrypt,WPAAuth,IEEE11iEncrypt,IEEE11iAuth,
+              WPAand11iEncrypt,WPAand11iAuth,Channel)
+            { this.domain=domain; this.enable=enable; this.name=name;
+              this.ssid=ssid; this.BeaconType=BeaconType;
+              this.BasicEncrypt=BasicEncrypt; this.BasicAuth=BasicAuth;
+              this.WPAEncrypt=WPAEncrypt; this.WPAAuth=WPAAuth;
+              this.IEEE11iEncrypt=IEEE11iEncrypt;
+              this.IEEE11iAuth=IEEE11iAuth;
+              this.WPAand11iEncrypt=WPAand11iEncrypt;
+              this.WPAand11iAuth=WPAand11iAuth; this.Channel=Channel; }
+            var w = new stWlan(
+              "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1",
+              "1","SSID1","HomeNet","11i","None","None","TKIP",
+              "PSKAuthentication","AES","PSKAuthentication","TKIPandAES",
+              "PSKAuthentication","6");
+            </script>
+        """.trimIndent()
+        val state = WifiControl.parseWlanStatus("/html/status/wlaninfo.asp", html)!!
+        assertEquals(1, state.ssids.size)
+        assertEquals("HomeNet", state.ssids[0].name)
+        assertEquals(true, state.ssids[0].enabled)
+        assertEquals(6, state.ssids[0].channel)
+        assertEquals("11i", state.ssids[0].beaconType)
+        // Status page is read-only: no domain, no password.
+        assertEquals(null, state.ssids[0].domain)
+        assertEquals(null, state.ssids[0].password)
+        assertEquals(true, state.radioEnabled)
+    }
+
+    @Test
+    fun `stPacketInfo and LANStats counters parse`() {
+        val wlan = """
+            <script>
+            function stPacketInfo(domain,totalBytesSent,totalPacketsSent,
+              totalBytesReceived,totalPacketsReceived)
+            { this.domain=domain; this.totalBytesSent=totalBytesSent;
+              this.totalPacketsSent=totalPacketsSent;
+              this.totalBytesReceived=totalBytesReceived;
+              this.totalPacketsReceived=totalPacketsReceived; }
+            var p = new stPacketInfo(
+              "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.Stats",
+              "1000000000","2000000","3000000000","4000000");
+            </script>
+        """.trimIndent()
+        val counters = TrafficCounters.parsePage("/html/status/wlaninfo.asp", wlan)
+        assertEquals(1, counters.size)
+        assertEquals(3000000000L, counters[0].rxBytes)
+        assertEquals(1000000000L, counters[0].txBytes)
+        assertEquals(CounterScope.SSID, counters[0].scope)
+
+        val eth = """
+            <script>
+            function LANStats(domain,txPackets,txBytes,rxPackets,rxBytes)
+            { this.domain=domain; this.txPackets=txPackets;
+              this.txBytes=txBytes; this.rxPackets=rxPackets;
+              this.rxBytes=rxBytes; }
+            var e = new LANStats(
+              "InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1.Stats",
+              "100","5000000","200","9000000");
+            </script>
+        """.trimIndent()
+        val lan = TrafficCounters.parsePage("/html/status/ethinfo.asp", eth)
+        assertEquals(1, lan.size)
+        assertEquals(9000000L, lan[0].rxBytes)
+        assertEquals(5000000L, lan[0].txBytes)
+        assertEquals(CounterScope.LAN_PORT, lan[0].scope)
+    }
+
+    @Test
     fun `empty and garbage pages yield no objects`() {
         assertEquals(0, Parsers.jsObjects("<html><body>404</body></html>").size)
         assertEquals(0, Parsers.labelValues("").size)
