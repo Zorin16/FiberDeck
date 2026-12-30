@@ -153,7 +153,9 @@ private fun RouterClient.PanelSession.rankedCandidates(
         }
         .sortedBy { it.first }
         .map { it.second }
-    return (discovered + static).distinct()
+    // Menu-discovered first; guesses capped (probe-storm guard).
+    return if (discovered.isNotEmpty()) discovered.distinct().take(3)
+    else static.distinct().take(3)
 }
 
 private fun RouterClient.PanelSession.findWlanBasicPage(): FoundPage =

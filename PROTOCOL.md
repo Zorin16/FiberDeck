@@ -718,3 +718,18 @@ logs in as telecomadmin but feature-detects anyway.
 - Eth `/html/status/ethinfo.asp`:
   `LANStats(domain,txPackets,txBytes,rxPackets,rxBytes)`, `GEInfo`,
   `DHCPInfo`. Device info vars: `cpuUsed`, `memUsed`, `dev_uptime`.
+
+
+## v1.5.0 session discipline (device evidence 2026-12-30)
+
+- Confirmed V1R006 paths: status deviceinfo/waninfo/opticinfo/
+  userdevinfo/ethinfo/wlaninfo, security macfilter/ipincoming,
+  management reset/account, common wan_list and friends. These are
+  hardcoded and cached per profile; guesses are only for unknown
+  families, paced and budgeted.
+- Session death shape: every path answers 404 with a 53-byte body
+  (genuine missing pages answer 47 bytes), or bounces to the login
+  page. Recovery is exactly one silent cookie-tid re-login plus one
+  retry of the failed read; writes are never resent.
+- Never probe-all automatically: the old single-threaded server
+  loses the session under a request storm.

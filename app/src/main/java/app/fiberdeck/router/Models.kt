@@ -36,8 +36,17 @@ data class WanConnection(
     val packetsReceived: Long? = null,
 ) {
     val isConnected: Boolean
-        get() = status?.contains("connect", ignoreCase = true) == true &&
-            !status.contains("disconnect", ignoreCase = true)
+        get() {
+            val s = status ?: return false
+            if (s.contains("disconnect", true) ||
+                s.contains("offline", true)
+            ) {
+                return false
+            }
+            // WanPPP reports Connected; some objects report ONLINE/Up.
+            return s.contains("connect", true) ||
+                s.equals("ONLINE", true) || s.equals("Up", true)
+        }
 
     val isInternet: Boolean
         get() = serviceType?.contains("INTERNET", ignoreCase = true) == true ||

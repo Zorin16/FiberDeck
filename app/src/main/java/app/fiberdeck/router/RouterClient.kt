@@ -31,7 +31,53 @@ class RouterClient(
     private val http: PanelTransport = RouterHttp(host),
     private val loginPacingMs: Long = 700,
     private val retryDelayMs: Long = 800,
+    private val requestPacingMs: Long = 250,
+    cachedPages: Map<String, String> = emptyMap(),
+    private val onPagesIdentified: ((Map<String, String>) -> Unit)? = null,
 ) {
+    /** Panel requests this session (diagnostics; probe-storm guard). */
+    @Volatile var panelRequestCount: Int = 0
+        private set
+    private var lastRequestAtMs: Long = 0
+
+    /** Feature name -> confirmed/cached page path (never evicted). */
+    internal val identifiedPages = mutableMapOf<String, String>()
+
+    init {
+        // Confirmed V1R006 paths + persisted cache: identified once,
+        // never lost to a later 404 / session expiry.
+        identifiedPages.putAll(CONFIRMED_PAGES)
+        identifiedPages.putAll(cachedPages)
+    }
+
+    internal fun rememberPage(feature: String, path: String) {
+        if (identifiedPages[feature] != path) {
+            identifiedPages[feature] = path
+            onPagesIdentified?.invoke(identifiedPages.toMap())
+        }
+    }
+
+    companion object {
+        /** Device-confirmed paths on the plain HG8245 V1R006 panel. */
+        val CONFIRMED_PAGES: Map<String, String> = mapOf(
+            "device information" to "/html/status/deviceinfo.asp",
+            "WAN information" to "/html/status/waninfo.asp",
+            "optical information" to "/html/status/opticinfo.asp",
+            "connected devices" to "/html/status/userdevinfo.asp",
+            "wifi status" to "/html/status/wlaninfo.asp",
+            "traffic" to "/html/status/wlaninfo.asp",
+            "mac filter" to "/html/security/macfilter.asp",
+            "WLAN MAC filter" to "/html/security/macfilter.asp",
+            "ip filter" to "/html/security/ipincoming.asp",
+            "IP filter" to "/html/security/ipincoming.asp",
+            "reboot" to "/html/management/reset.asp",
+            "system tools" to "/html/management/reset.asp",
+            "modify password" to "/html/management/account.asp",
+            "modify login password" to "/html/management/account.asp",
+        )
+        /** Unknown-family probe budget per explicit diagnostics run. */
+        const val MAX_PROBE_REQUESTS = 24
+    }
     private val mutex = Mutex()
 
     @Volatile
@@ -868,12 +914,27 @@ class RouterClient(
 
     /** GETs a panel page; throws SessionExpired if bounced to the login page. */
     private fun fetch(path: String): HttpResponse {
+        // Pace requests: the old single-threaded panel dies under a
+        // probe storm (v1.4.0 evidence: session lost mid-probe).
+        if (requestPacingMs > 0 && lastRequestAtMs > 0) {
+            val wait = requestPacingMs -
+                (System.currentTimeMillis() - lastRequestAtMs)
+            if (wait > 0) Thread.sleep(wait)
+        }
+        panelRequestCount++
         val response = try {
             http.request("GET", path, headers = panelHeaders("/index.asp"))
         } catch (e: IOException) {
             throw RouterException.Unreachable(host, e)
+        } finally {
+            lastRequestAtMs = System.currentTimeMillis()
         }
-        if (looksLikeLoginPage(response.body)) {
+        // Session expiry shapes: bounced to login page, or the
+        // 53-byte 404 this firmware returns for every path once the
+        // session is dead (genuine missing pages answer 47 bytes).
+        if (looksLikeLoginPage(response.body) ||
+            (response.code == 404 && response.bodyBytes.size == 53)
+        ) {
             loggedIn = false
             throw RouterException.SessionExpired()
         }
@@ -908,7 +969,10 @@ class RouterClient(
             if (response.code == 404 || response.body.isBlank()) continue
             if (response.code !in 200..299) continue
             sawPage = true
-            parse(response.body)?.let { return PageResult.Ok(it) }
+            parse(response.body)?.let {
+                rememberPage(feature, path)
+                return PageResult.Ok(it)
+            }
         }
         return if (sawPage) {
             PageResult.Unparsed(
@@ -1002,8 +1066,6 @@ class RouterClient(
      * Authenticated panel access for the Batch 2 write engine. All calls
      * run on the client's single socket under its mutex.
      */
-    /** Feature name -> page path that identified itself this session. */
-    internal val identifiedPages = mutableMapOf<String, String>()
 
     /**
      * Redacted per-feature page probe shapes (path, HTTP code, size,
@@ -1042,79 +1104,50 @@ class RouterClient(
      * reboot, password and traffic — not just the dashboard pages.
      * Shapes only; see [recordProbe].
      */
+    /**
+     * Explicit-diagnostics-only probing of UNKNOWN feature families.
+     * Confirmed/cached families are never re-probed (v1.4.0: probe-all
+     * on Settings open hammered the panel and killed the session).
+     * Hard budget of [MAX_PROBE_REQUESTS] paced requests.
+     */
     suspend fun probeAllFeaturePages() = mutex.withLock {
         if (!loggedIn) return@withLock
         if (discoveredPages.isEmpty()) discoveredPages = discoverPages()
         val families = linkedMapOf(
-            "menu array" to listOf(
-                "getMenuArray", "/js/asp/getMenuArray.asp",
-            ),
-            "WAN common scripts" to listOf(
-                "wan_list", "/common/wan_list.asp",
-                "/common/wan_address_acquire.asp", "/common/ont_state.asp",
-                "/common/wan_ipv6_state.asp", "/common/feature_info.asp",
-            ),
-            "WLAN status" to listOf(
-                "wlaninfo", "/html/status/wlaninfo.asp",
-            ),
-            "MAC filter" to listOf(
-                "macfilter", "/html/security/macfilter.asp",
-            ),
             "WLAN basic" to listOf(
                 "wlanbasic", "/html/bbsp/wlanbasic/wlanbasic.asp",
                 "/html/amp/wlanbasic/wlanbasic.asp",
-                "/html/wlan/wlanbasic.asp", "/html/ssmp/wlanbasic/wlanbasic.asp",
-                "/html/security/wlanbasic.asp", "/html/wlanbasic.asp",
             ),
             "WLAN advanced" to listOf(
                 "wlanadvanced", "/html/bbsp/wlanadvanced/wlanadvanced.asp",
                 "/html/amp/wlanadvanced/wlanadvanced.asp",
-                "/html/wlan/wlanadvanced.asp", "/html/wlanadvanced.asp",
             ),
             "dhcp server" to listOf(
                 "dhcpserver", "/html/bbsp/dhcpserver/dhcpserver.asp",
-                "/html/lan/dhcpserver.asp", "/html/amp/dhcpserver/dhcpserver.asp",
-                "/html/lan/lanhostconfig.asp",
+                "/html/lan/dhcpserver.asp",
             ),
             "DHCP static IP" to listOf(
                 "dhcpstatic", "/html/bbsp/dhcpstatic/dhcpstatic.asp",
-                "/html/lan/dhcpstatic.asp", "/html/amp/dhcpstatic/dhcpstatic.asp",
-            ),
-            "WLAN MAC filter" to listOf(
-                "wlanmacfilter", "/html/bbsp/wlanmacfilter/wlanmacfilter.asp",
-                "/html/security/wlanmacfilter.asp",
-                "/html/amp/wlanmacfilter/wlanmacfilter.asp",
-            ),
-            "IP filter" to listOf(
-                "ipoutgoing", "/html/security/ipoutgoing.asp",
-                "/html/security/ipincoming.asp", "/html/security/ipfilter.asp",
-            ),
-            "system tools" to listOf(
-                "reset", "/html/management/reset.asp",
-                "/html/ssmp/management/reset.asp", "/html/system/reset.asp",
-                "/html/management/systemtools.asp",
-            ),
-            "modify login password" to listOf(
-                "modifypassword", "/html/management/modifypassword.asp",
-                "/html/ssmp/management/modifypassword.asp",
-                "/html/system/modifypassword.asp",
-            ),
-            "traffic" to listOf(
-                "ethinfo", "/html/status/ethinfo.asp",
-                "/html/status/wlaninfo.asp", "/html/status/packetinfo.asp",
-                "/html/bbsp/common/GetWanInfoStats.asp",
+                "/html/lan/dhcpstatic.asp",
             ),
         )
+        var budget = MAX_PROBE_REQUESTS
         for ((feature, static) in families) {
+            if (budget <= 0) break
+            // Already identified (confirmed/cache/menu): skip entirely.
+            val known = identifiedPages[feature] ?: identifiedPages[
+                feature.lowercase()
+            ]
+            if (known != null) continue
             val paths = candidates(static.first(), *static.drop(1).toTypedArray())
-            for (path in paths.take(8)) {
+            for (path in paths.take(4)) {
+                if (budget-- <= 0) break
                 val response = runCatching { fetch(path) }.getOrNull()
                     ?: continue
                 recordProbe(feature, path, response.body, response.code)
                 if (response.code in 200..299 && response.body.isNotBlank()) {
-                    identifiedPages.putIfAbsent(feature, path)
-                    // Common WAN scripts: probe every one, shapes matter.
-                    if (!feature.contains("common")) break
+                    rememberPage(feature, path)
+                    break
                 }
             }
         }
@@ -1122,6 +1155,10 @@ class RouterClient(
 
     /** One complete redacted report: login scheme + feature probes. */
     fun fullDiagnostics(): String = buildString {
+        appendLine(
+            "session: loggedIn=$loggedIn, panel requests=$panelRequestCount, " +
+                "cached pages=${identifiedPages.size}",
+        )
         appendLine(lastLoginDiagnostics ?: "FiberDeck login diagnostics: none yet")
         appendLine("--- feature page probes ---")
         if (probeLog.isEmpty()) {
@@ -1304,16 +1341,12 @@ class RouterClient(
         listOf(
             // The menu tree itself (confirmed V1R006): every feature
             // page path lives in this array, not in guessed candidates.
+            // Two seeds only — no seed storm on the old server.
             "/js/asp/getMenuArray.asp",
-            "/index.asp", "/html/index.asp", "/frame.asp",
-            "/html/frame.asp", "/menu.asp", "/html/menu.asp",
-            "/top.asp", "/html/top.asp", "/left.asp", "/html/left.asp",
-            "/main.asp", "/html/main.asp", "/home.asp", "/html/home.asp",
-            "/html/frame/frame.asp", "/frame/frame.asp",
-            "/html/menu/menu.asp", "/menu/menu.asp",
+            "/index.asp",
         ).forEach { queue.add(it to 0) }
         var fetches = 0
-        while (queue.isNotEmpty() && fetches < 70) {
+        while (queue.isNotEmpty() && fetches < 12) {
             val (path, depth) = queue.removeFirst()
             if (!visited.add(path)) continue
             val response = runCatching { fetch(path) }.getOrNull() ?: continue
@@ -1329,7 +1362,7 @@ class RouterClient(
                     .filter { !it.contains("jquery", true) }
                     .take(4)
                     .flatMap { script ->
-                        if (fetches >= 70 || !visited.add(script)) {
+                        if (fetches >= 12 || !visited.add(script)) {
                             emptyList()
                         } else {
                             fetches++
@@ -1413,16 +1446,22 @@ class RouterClient(
             if (identifiedPages.containsKey(feature)) continue
             pages.firstOrNull { path ->
                 keywords.any { path.contains(it, ignoreCase = true) }
-            }?.let { identifiedPages[feature] = it }
+            }?.let { rememberPage(feature, it) }
         }
     }
 
     /** Discovered pages whose path mentions [keyword], then static guesses. */
     private fun candidates(keyword: String, vararg static: String): List<String> {
+        val confirmed = identifiedPages.values.filter {
+            it.contains(keyword, ignoreCase = true)
+        }
         val discovered = discoveredPages.filter {
             it.contains(keyword, ignoreCase = true)
         }.sortedByDescending { it.contains("/status/", ignoreCase = true) }
-        return (discovered + static.toList()).distinct()
+        val known = (confirmed + discovered).distinct()
+        // Known-good path exists: never burn requests on guesses.
+        if (known.isNotEmpty()) return known.take(3)
+        return static.toList().distinct().take(4)
     }
 
     // ---- per-feature fetches + mapping -----------------------------------
@@ -1637,8 +1676,9 @@ class RouterClient(
                 (it.endsWith(".js", true) || it.endsWith(".asp", true)) &&
                     !it.contains("jquery", true)
             }
+            .filter { it.contains("/common/", true) || it.endsWith(".asp", true) }
             .sortedByDescending { it.contains("/common/", true) }
-            .take(8)
+            .take(6)
             .joinToString("\n") { script ->
                 val response = runCatching { fetch(script) }.getOrNull()
                 if (response != null) {
@@ -1747,7 +1787,7 @@ class RouterClient(
                 wanFromFields(record.fields)?.let { extras += it }
             }
             val vars = Parsers.varAssignments(body)
-            val dnsFromVars = listOf("MainDnss", "MainDns", "DNSServers", "DnsServers")
+            val dnsFromVars = listOf("MainDnss", "MainDns", "DNSServers", "DnsServers", "DnsServerList", "dnss", "DnsServer", "DNSServer")
                 .firstNotNullOfOrNull { vars[it] }
                 ?.let {
                     Regex("""(\d{1,3}\.){3}\d{1,3}""").findAll(it)
@@ -1804,7 +1844,12 @@ class RouterClient(
         base.copy(
             name = base.name ?: extra.name,
             serviceType = base.serviceType ?: extra.serviceType,
-            status = base.status ?: extra.status,
+            status = when {
+                extra.status?.contains("connect", true) == true &&
+                    extra.status?.contains("disconnect", true) != true ->
+                    extra.status
+                else -> base.status ?: extra.status
+            },
             ipAddress = base.ipAddress ?: extra.ipAddress,
             subnetMask = base.subnetMask ?: extra.subnetMask,
             gateway = base.gateway ?: extra.gateway,
@@ -1833,16 +1878,19 @@ class RouterClient(
         )?.let { Parsers.findIpv4(it) }
         val name = pick("WanName", "Name", "ConnectionName", "ServiceName")
             ?.takeUnless { Parsers.findIpv4(it) == it }
-        if (status == null && ip == null && name == null) return null
+        val hasPackets = pick("PacketsSent", "PacketsReceived") != null
+        if (status == null && ip == null && name == null && !hasPackets) {
+            return null
+        }
         val dnsRaw = listOfNotNull(
             pick("DNSServers", "DnsServers", "DNS", "PrimaryDNS", "DnsServer", "DNSServer1", "MainPriDNS"),
             pick("SecondaryDNS", "DnsServer2", "DNSServer2", "MainSecDNS"),
         ).joinToString(",")
         val vlan = pick("VLANID", "VlanId", "VLAN", "VID", "X_HW_VLAN", "VlanIDMark")
-        val priority = pick("Priority", "VLANPriority", "PBit")
+        val priority = pick("Priority", "VLANPriority", "PBit", "Pri8021", "DefaultPriority")
         return WanConnection(
             name = name,
-            serviceType = pick("ServiceType", "Service", "WanType")
+            serviceType = pick("ServiceType", "Service", "WanType", "ServiceList")
                 ?: name?.let {
                     when {
                         it.contains("INTERNET", true) -> "INTERNET"
@@ -1871,12 +1919,18 @@ class RouterClient(
             )?.takeUnless { Parsers.findIpv4(it) == it },
             uptimeSeconds = Parsers.parseDurationSeconds(
                 pick("Uptime", "UpTime", "ConnectedTime", "Duration", "OnlineTime", "ConnectionUpTime"),
-            ),
+            )?.takeIf { it > 0 },
             bytesSent = Parsers.parseLong(
                 pick("BytesSent", "TxBytes", "SentBytes", "TotalBytesSent"),
             ),
             bytesReceived = Parsers.parseLong(
                 pick("BytesReceived", "RxBytes", "ReceivedBytes", "TotalBytesReceived"),
+            ),
+            packetsSent = Parsers.parseLong(
+                pick("PacketsSent", "TxPackets", "SentPackets"),
+            ),
+            packetsReceived = Parsers.parseLong(
+                pick("PacketsReceived", "RxPackets", "ReceivedPackets"),
             ),
         )
     }

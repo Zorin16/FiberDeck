@@ -412,4 +412,47 @@ class ParsersTest {
         assertEquals(0, Parsers.jsObjects("<html><body>404</body></html>").size)
         assertEquals(0, Parsers.labelValues("").size)
     }
+
+    @Test
+    fun `WanPPP online status packets dns uptime retained`() {
+        val html = """
+            <script>
+            function WanPPP(domain,Status,ConnectionStatus,Name,ServiceList,
+              IPAddress,Gateway,SubnetMask,VlanID,Pri8021,Uptime)
+            { this.domain=domain; this.Status=Status;
+              this.ConnectionStatus=ConnectionStatus; this.Name=Name;
+              this.ServiceList=ServiceList; this.IPAddress=IPAddress;
+              this.Gateway=Gateway; this.SubnetMask=SubnetMask;
+              this.VlanID=VlanID; this.Pri8021=Pri8021;
+              this.Uptime=Uptime; }
+            function PONPackageInfo(x,PacketsSent,PacketsReceived)
+            { this.PacketsSent=PacketsSent;
+              this.PacketsReceived=PacketsReceived; }
+            var w = new WanPPP("x","ONLINE","Connected",
+              "1_INTERNET_R_VID_1","INTERNET","10.0.0.2","10.0.0.1",
+              "255.255.255.255","1","0","11520");
+            var p = new PONPackageInfo("x","690371","1814469");
+            var DnsServerList = new Array("8.8.8.8","1.1.1.1");
+            </script>
+        """.trimIndent()
+        val wan = RouterClient("192.168.100.1", "u", "p").parseWan(html)!!
+        val internet = wan.first { it.isInternet }
+        assertEquals(true, internet.isConnected)
+        assertEquals(690371L, internet.packetsSent)
+        assertEquals(1814469L, internet.packetsReceived)
+        assertEquals(listOf("8.8.8.8", "1.1.1.1"), internet.dnsServers)
+        assertEquals(11520L, internet.uptimeSeconds)
+        assertEquals("1 / 0", internet.vlanId)
+    }
+
+    @Test
+    fun `traffic candidates are confirmed pages only`() {
+        assertEquals(
+            listOf(
+                "/html/status/wlaninfo.asp",
+                "/html/status/ethinfo.asp",
+            ),
+            TrafficCounters.staticCandidates,
+        )
+    }
 }

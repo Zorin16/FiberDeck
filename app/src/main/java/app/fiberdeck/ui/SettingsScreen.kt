@@ -91,7 +91,6 @@ fun SettingsScreen(
     onDismissMessage: () -> Unit = {},
     onPrepareDiagnostics: () -> Unit = {},
 ) {
-    androidx.compose.runtime.LaunchedEffect(Unit) { onPrepareDiagnostics() }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -199,6 +198,9 @@ fun SettingsScreen(
                     var diagCopied by remember { mutableStateOf(false) }
                     OutlinedButton(
                         onClick = {
+                            // Explicit copy only: probing unknown
+                            // families never runs on Settings open.
+                            onPrepareDiagnostics()
                             state.fullDiagnostics?.let {
                                 clipboard.setText(AnnotatedString(it))
                                 diagCopied = true

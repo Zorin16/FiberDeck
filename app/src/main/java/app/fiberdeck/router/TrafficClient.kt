@@ -12,7 +12,6 @@ package app.fiberdeck.router
  * it stops and reports, instead of kicking a browser session.
  */
 
-private const val MAX_PROBE_PAGES = 16
 
 /**
  * Full counter discovery. Re-logs in once on expiry like other reads
@@ -40,11 +39,9 @@ private fun probeLocked(
     val candidates: List<String> = if (knownPages != null) {
         knownPages
     } else {
-        session.ensureDiscovered()
-        session.candidatesFor(
-            TrafficCounters.discoveryKeywords,
-            TrafficCounters.staticCandidates,
-        ).take(MAX_PROBE_PAGES)
+        // Known-good pages only (stPacketInfo + LANStats). Probing
+        // guessed candidates killed the session in v1.4.0.
+        TrafficCounters.staticCandidates
     }
     val counters = mutableListOf<TrafficCounter>()
     val checked = mutableListOf<CheckedPage>()

@@ -70,24 +70,10 @@ object TrafficCounters {
      * only fill gaps. Bounded so a probe stays a handful of page loads
      * on the single panel session.
      */
+    /** Device-confirmed counter pages only; no candidate probing. */
     val staticCandidates = listOf(
-        "/html/status/waninfo.asp",
-        "/html/bbsp/waninfo/waninfo.asp",
-        "/html/bbsp/common/waninfo.asp",
-        "/html/bbsp/wan/waninfo.asp",
-        "/html/bbsp/common/GetWanInfoStats.asp",
-        "/html/status/ethinfo.asp",
-        "/html/bbsp/ethinfo/ethinfo.asp",
         "/html/status/wlaninfo.asp",
-        "/html/bbsp/wlaninfo/wlaninfo.asp",
-        "/html/bbsp/common/GetWlanInfoStats.asp",
-        "/html/status/packetinfo.asp",
-        "/html/bbsp/common/packetinfo.asp",
-        "/html/waninfo.asp",
         "/html/status/ethinfo.asp",
-        "/html/ethinfo.asp",
-        "/html/status/wlaninfo.asp",
-        "/html/packetinfo.asp",
     )
 
     /** Keywords that mark a discovered link as worth probing for counters. */

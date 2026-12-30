@@ -52,6 +52,21 @@ class CredentialStore(context: Context) {
         prefs.edit().putString(KEY_LAST, profile.id).apply()
     }
 
+    /** Persisted identified panel pages per profile (paths only). */
+    fun identifiedPages(profileId: String): Map<String, String> =
+        prefs.getString("pages_$profileId", null)
+            ?.split('\n')?.mapNotNull { line ->
+                val i = line.indexOf('=')
+                if (i <= 0) null else line.substring(0, i) to line.substring(i + 1)
+            }?.toMap() ?: emptyMap()
+
+    fun saveIdentifiedPages(profileId: String, pages: Map<String, String>) {
+        prefs.edit().putString(
+            "pages_$profileId",
+            pages.entries.joinToString("\n") { "${it.key}=${it.value}" },
+        ).apply()
+    }
+
     fun lastProfile(): RouterProfile? =
         prefs.getString(KEY_LAST, null)?.let { load(it) } ?: profiles().firstOrNull()
 

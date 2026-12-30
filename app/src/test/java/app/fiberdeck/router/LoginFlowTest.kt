@@ -78,6 +78,7 @@ class LoginFlowTest {
         http = transport,
         loginPacingMs = 0,
         retryDelayMs = 0,
+        requestPacingMs = 0,
     )
 
     @Test
@@ -1463,6 +1464,52 @@ class LoginFlowTest {
         assertEquals(
             1,
             transport.requests.count { it.path.contains("login.cgi") },
+        )
+    }
+
+    @Test
+    fun `53 byte 404 session expiry relogins once and retries read once`() {
+        var featureHits = 0
+        val transport = FakeTransport { req, _ ->
+            when {
+                req.path == "/" -> response(cookieTidPage)
+                req.path == "/js/md5.js" ->
+                    response("function hex_md5(s){return s;}")
+                req.path == "/login.cgi" ->
+                    response("<html><frameset></frameset></html>")
+                req.path == "/html/status/deviceinfo.asp" -> {
+                    featureHits++
+                    if (featureHits == 1) {
+                        response("x".repeat(53), 404)
+                    } else {
+                        response("<html>device info page</html>")
+                    }
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        val (code, _) = kotlinx.coroutines.runBlocking {
+            c.withPanelSession {
+                it.fetchRaw("/html/status/deviceinfo.asp")
+            }
+        }
+        assertEquals(200, code)
+        assertEquals(2, featureHits)
+        // Initial login + exactly one silent re-login, never a loop.
+        assertEquals(
+            2,
+            transport.requests.count { it.path.contains("login.cgi") },
+        )
+        // Confirmed page cache survives the expiry.
+        assertEquals(
+            "/html/status/deviceinfo.asp",
+            c.identifiedPages["device information"],
+        )
+        assertEquals(
+            "/html/security/macfilter.asp",
+            c.identifiedPages["mac filter"],
         )
     }
 }

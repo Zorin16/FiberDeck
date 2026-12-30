@@ -4,6 +4,23 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.5.0] — 2026-12-30
+
+v1.4.0 device evidence: WAN IP/gateway/VLAN/PPPoE, CPU/memory/uptime
+and fiber Rx all real, but the hero said "Internet is down", packet
+rows vanished, Traffic claimed no counters, and device controls
+claimed confirmed pages were not exposed. Root cause: probe-all on
+Settings open hammered the old single-threaded panel, the session
+died mid-probe (53-byte 404s), and identified pages were lost.
+v1.5.0: paced panel requests with a hard probe budget, probing only
+unknown families on explicit diagnostics copy (never on Settings
+open), device-confirmed paths hardcoded and identified pages
+persisted per router profile, 53-byte-404/login-page session-expiry
+detection with exactly one silent re-login and one read retry,
+WanPPP Connected/ONLINE status, PON packets/DNS/uptime retained
+through enrichment, and Traffic reading the confirmed wlaninfo /
+ethinfo counter pages directly with no candidate probing.
+
 ## [1.4.0] — 2026-12-30
 
 v1.3.0 device test confirmed: Internet up, Fiber Rx -18.12 dBm

@@ -276,7 +276,13 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.connecting) return
         _state.update { it.copy(connecting = true, error = null, loginDiagnostics = null) }
         viewModelScope.launch {
-            val newClient = RouterClient(profile.host, profile.username, profile.password)
+            val newClient = RouterClient(
+                profile.host, profile.username, profile.password,
+                cachedPages = store.identifiedPages(profile.id),
+                onPagesIdentified = { pages ->
+                    store.saveIdentifiedPages(profile.id, pages)
+                },
+            )
             try {
                 val snapshot = newClient.snapshot()
                 client?.close()

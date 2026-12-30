@@ -29,11 +29,9 @@ package app.fiberdeck.router
 
 private val MAC_FILTER_KEYWORDS = listOf("wlanmac", "macfilter", "mac_filter", "filtermac")
 private val MAC_FILTER_STATIC = listOf(
+    "/html/security/macfilter.asp", // device-confirmed V1R006
     "/html/bbsp/wlanmacfilter/wlanmacfilter.asp",
     "/html/security/wlanmacfilter.asp",
-    "/html/bbsp/macfilter/wlanmacfilter.asp",
-    "/html/wlan/wlanmacfilter.asp",
-    "/html/security/macfilter.asp",
     "/html/bbsp/macfilter/macfilter.asp",
     "/html/wlanmacfilter.asp",
     "/html/security/wlanmac.asp",
@@ -43,8 +41,8 @@ private val MAC_FILTER_STATIC = listOf(
 
 private val IP_FILTER_KEYWORDS = listOf("ipoutgoing", "ipincoming", "ipfilter", "ip_filter")
 private val IP_FILTER_STATIC = listOf(
+    "/html/security/ipincoming.asp", // device-confirmed V1R006
     "/html/security/ipoutgoing.asp",
-    "/html/security/ipincoming.asp", // verified page (PROTOCOL.md)
     "/html/security/ipfilter.asp",
     "/html/ipfilter.asp",
     "/html/security/ipoutgoingfilter.asp",
@@ -100,9 +98,13 @@ internal fun RouterClient.PanelSession.findPage(
     var hint: String? = null
     // A page that identified itself earlier this session is tried first,
     // so repeat loads do not re-probe every candidate path.
-    val candidates = listOfNotNull(identifiedPages[featureName]) +
-        candidatesFor(keywords, static)
-    for (path in candidates.distinct()) {
+    val known = identifiedPages[featureName]
+    val candidates = if (known != null) {
+        listOf(known)
+    } else {
+        candidatesFor(keywords, static).distinct().take(4)
+    }
+    for (path in candidates) {
         val page = fetchPage(path) ?: continue
         sawPage = true
         if (identify(page)) {
@@ -156,7 +158,7 @@ private fun RouterClient.PanelSession.readLanConfig(
     reservationsPage: PanelPage?,
 ): LanConfig {
     ensureDiscovered()
-    for (path in candidatesFor(DHCP_SERVER_KEYWORDS, DHCP_SERVER_STATIC)) {
+    for (path in candidatesFor(DHCP_SERVER_KEYWORDS, DHCP_SERVER_STATIC).take(3)) {
         val page = fetchPage(path) ?: continue
         DeviceControlParse.parseLanConfig(page, host)?.let { return it }
     }
