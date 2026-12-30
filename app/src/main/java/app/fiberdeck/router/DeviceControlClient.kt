@@ -99,12 +99,14 @@ internal fun RouterClient.PanelSession.findPage(
     // A page that identified itself earlier this session is tried first,
     // so repeat loads do not re-probe every candidate path.
     val known = identifiedPages[featureName]
-    val candidates = if (known != null) {
+    var candidates = if (known != null) {
         listOf(known)
     } else {
         candidatesFor(keywords, static).distinct().take(4)
     }
-    for (path in candidates) {
+    var index = 0
+    while (index < candidates.size) {
+        val path = candidates[index++]
         val page = fetchPage(path) ?: continue
         sawPage = true
         if (identify(page)) {
@@ -112,6 +114,15 @@ internal fun RouterClient.PanelSession.findPage(
             return FoundPage(page, null)
         }
         if (hint == null) hint = rejectedHint(page)
+        if (path == known) {
+            // A cached page that no longer identifies itself was
+            // misidentified by an older build (e.g. wlaninfo cached
+            // as WLAN Basic): evict it and try the real candidates
+            // instead of being stuck on it forever (v1.9.0).
+            identifiedPages.remove(featureName)
+            candidates = candidates + candidatesFor(keywords, static)
+                .distinct().filter { it != known }.take(4)
+        }
     }
     val reason = hint ?: if (sawPage) {
         "A $featureName page loaded but FiberDeck could not identify its " +

@@ -33,10 +33,10 @@ class LiveStatsTest {
             counter(3_500_000, 750_000, 3_000, 900),
             elapsedMillis = 2_000,
         )!!
-        assertEquals(10.0, rates.downMbps, 0.001)
-        assertEquals(1.0, rates.upMbps, 0.001)
-        assertEquals(1.25, rates.downMBps, 0.001)
-        assertEquals(0.125, rates.upMBps, 0.001)
+        assertEquals(10.0, rates.downMbps!!, 0.001)
+        assertEquals(1.0, rates.upMbps!!, 0.001)
+        assertEquals(1.25, rates.downMBps!!, 0.001)
+        assertEquals(0.125, rates.upMBps!!, 0.001)
         assertEquals(1_000.0, rates.downPps!!, 0.001)
         assertEquals(200.0, rates.upPps!!, 0.001)
     }
@@ -50,7 +50,7 @@ class LiveStatsTest {
             elapsedMillis = 2_000,
         )!!
         // Wrapped delta = 2.5 MB over 2 s = 10 Mbps.
-        assertEquals(10.0, rates.downMbps, 0.001)
+        assertEquals(10.0, rates.downMbps!!, 0.001)
     }
 
     @Test
@@ -114,5 +114,28 @@ class LiveStatsTest {
         assertEquals("—", LiveStatsLogic.formatCount(null))
         assertEquals("12.3", LiveStatsLogic.formatMbps(12.34))
         assertEquals("1,234", LiveStatsLogic.formatCount(1234))
+    }
+
+    @Test
+    fun `packets-only counter yields packet rate and null byte speed`() {
+        fun pon(rxPackets: Long, txPackets: Long) = TrafficCounter(
+            id = "wan:pon",
+            label = "WAN (PON packets)",
+            scope = CounterScope.WAN,
+            rxBytes = null,
+            txBytes = null,
+            rxPackets = rxPackets,
+            txPackets = txPackets,
+            sourcePage = "/html/status/waninfo.asp",
+            constructor = "PONPackageInfo",
+        )
+        val rates = LiveStatsLogic.rates(
+            pon(1_000, 500), pon(3_000, 900), elapsedMillis = 2_000,
+        )!!
+        assertNull(rates.downMbps)
+        assertNull(rates.upMbps)
+        assertNull(rates.downMBps)
+        assertEquals(1_000.0, rates.downPps!!, 0.001)
+        assertEquals(200.0, rates.upPps!!, 0.001)
     }
 }

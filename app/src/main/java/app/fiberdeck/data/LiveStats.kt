@@ -14,10 +14,11 @@ import app.fiberdeck.router.TrafficCounters
  */
 
 data class LiveRates(
-    val downMbps: Double,
-    val upMbps: Double,
-    val downMBps: Double,
-    val upMBps: Double,
+    /** Null for packets-only counters (PON): never invented. */
+    val downMbps: Double?,
+    val upMbps: Double?,
+    val downMBps: Double?,
+    val upMBps: Double?,
     /** Packets/sec; null when the counter carries no packet counts. */
     val downPps: Double?,
     val upPps: Double?,
@@ -40,28 +41,35 @@ object LiveStatsLogic {
         elapsedMillis: Long,
     ): LiveRates? {
         if (elapsedMillis !in 300..15_000) return null
-        val downBytes = TrafficCounters.rateBytesPerSecond(
-            TrafficCounters.diff(previous.rxBytes, current.rxBytes),
-            elapsedMillis,
-        ) ?: return null
-        val upBytes = TrafficCounters.rateBytesPerSecond(
-            TrafficCounters.diff(previous.txBytes, current.txBytes),
-            elapsedMillis,
-        ) ?: return null
-        fun pps(before: Long?, after: Long?): Double? {
+        fun rate(before: Long?, after: Long?): Double? {
             if (before == null || after == null) return null
             return TrafficCounters.rateBytesPerSecond(
                 TrafficCounters.diff(before, after),
                 elapsedMillis,
             )
         }
+        val downBytes = rate(previous.rxBytes, current.rxBytes)
+        val upBytes = rate(previous.txBytes, current.txBytes)
+        val downPps = rate(previous.rxPackets, current.rxPackets)
+        val upPps = rate(previous.txPackets, current.txPackets)
+        // No honest rate at all (reset / nothing measurable): null.
+        // Packets-only counters still yield packet rates with byte
+        // speed null — displayed as unavailable, never invented.
+        if (downBytes == null && upBytes == null &&
+            downPps == null && upPps == null
+        ) {
+            return null
+        }
+        // A byte-counter reset with packet rates surviving must not
+        // show a half-invented speed: both directions null together.
+        val bytesOk = downBytes != null && upBytes != null
         return LiveRates(
-            downMbps = downBytes * 8.0 / 1_000_000.0,
-            upMbps = upBytes * 8.0 / 1_000_000.0,
-            downMBps = downBytes / 1_000_000.0,
-            upMBps = upBytes / 1_000_000.0,
-            downPps = pps(previous.rxPackets, current.rxPackets),
-            upPps = pps(previous.txPackets, current.txPackets),
+            downMbps = if (bytesOk) downBytes!! * 8.0 / 1_000_000.0 else null,
+            upMbps = if (bytesOk) upBytes!! * 8.0 / 1_000_000.0 else null,
+            downMBps = if (bytesOk) downBytes!! / 1_000_000.0 else null,
+            upMBps = if (bytesOk) upBytes!! / 1_000_000.0 else null,
+            downPps = downPps,
+            upPps = upPps,
         )
     }
 

@@ -79,17 +79,20 @@ object UsageHistoryLogic {
         val samples = mutableListOf<UsageSample>()
         val updated = lastReads.toMutableMap()
         for (counter in counters) {
+            // Packets-only counters carry no bytes to record.
+            val rxBytes = counter.rxBytes ?: continue
+            val txBytes = counter.txBytes ?: continue
             val previous = lastReads[counter.id]
             updated[counter.id] = LastCounterRead(
                 counterId = counter.id,
                 label = counter.label,
-                rxBytes = counter.rxBytes,
-                txBytes = counter.txBytes,
+                rxBytes = rxBytes,
+                txBytes = txBytes,
                 atMillis = nowMillis,
             )
             if (previous == null) continue
-            val rxDiff = TrafficCounters.diff(previous.rxBytes, counter.rxBytes)
-            val txDiff = TrafficCounters.diff(previous.txBytes, counter.txBytes)
+            val rxDiff = TrafficCounters.diff(previous.rxBytes, rxBytes)
+            val txDiff = TrafficCounters.diff(previous.txBytes, txBytes)
             val rxDelta = (rxDiff as? TrafficCounters.CounterDiff.Delta)?.bytes
             val txDelta = (txDiff as? TrafficCounters.CounterDiff.Delta)?.bytes
             // Skip pure no-traffic heartbeats so polling every 2 s does

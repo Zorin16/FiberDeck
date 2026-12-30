@@ -54,6 +54,70 @@ data class FeatureHealthRow(
     val last: ActionLogEntry?,
 )
 
+
+/**
+ * Value-presence verdicts (v1.9.0): a feature logs OK/WORKING only
+ * when its key values were actually present, not merely because a
+ * page loaded. Details carry booleans/counts only — never values
+ * (no IP/SSID/MAC/password). Missing key fields are named so the
+ * uploaded log says exactly what did not parse.
+ */
+data class DashboardPresence(
+    val wanIp: Boolean,
+    val gateway: Boolean,
+    val dns: Boolean,
+    val opticalRx: Boolean,
+    val model: Boolean,
+    val devicesOnline: Int?,
+    /** Null = internet state unknown (not read), not "down". */
+    val internetUp: Boolean?,
+) {
+    val missing: List<String> = buildList {
+        if (internetUp == null) add("internetUp")
+        if (!wanIp && !opticalRx) add("wanIp|opticalRx")
+        if (devicesOnline == null) add("devicesOnline")
+    }
+    val working: Boolean get() = missing.isEmpty()
+    fun detail(): String =
+        "wanIp=$wanIp gateway=$gateway dns=$dns opticalRx=$opticalRx " +
+            "model=$model devicesOnline=${devicesOnline ?: "unknown"} " +
+            "internetUp=${internetUp ?: "unknown"}" +
+            if (missing.isEmpty()) "" else " missing=${missing.joinToString(",")}"
+}
+
+data class WifiPresence(
+    val ssidPresent: Boolean,
+    val channelPresent: Boolean,
+    val securityPresent: Boolean,
+    val enabledKnown: Boolean,
+    val ssidCount: Int,
+) {
+    val missing: List<String> = buildList {
+        if (!ssidPresent) add("ssidPresent")
+        if (!channelPresent) add("channelPresent")
+    }
+    val working: Boolean get() = missing.isEmpty()
+    fun detail(): String =
+        "ssidPresent=$ssidPresent channelPresent=$channelPresent " +
+            "securityPresent=$securityPresent enabledKnown=$enabledKnown " +
+            "ssidCount=$ssidCount" +
+            if (missing.isEmpty()) "" else " missing=${missing.joinToString(",")}"
+}
+
+data class TrafficPresence(
+    val counterChosen: Boolean,
+    val byteCounters: Boolean,
+    val packetCounters: Boolean,
+) {
+    val missing: List<String> =
+        if (counterChosen) emptyList() else listOf("counterSource")
+    val working: Boolean get() = counterChosen
+    fun detail(): String =
+        "counterChosen=$counterChosen byteCounters=$byteCounters " +
+            "packetCounters=$packetCounters" +
+            if (missing.isEmpty()) "" else " missing=${missing.joinToString(",")}"
+}
+
 object ActionLogLogic {
     const val MAX_ENTRIES = 300
     const val MAX_CHARS = 128_000

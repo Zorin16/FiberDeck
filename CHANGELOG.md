@@ -4,6 +4,38 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.9.0] — 2026-12-30
+
+Live counters + honest health, from v1.8.0 device log evidence
+(Login OK, Dashboard OK, Wi-Fi OK, Traffic FAIL
+dashboard-live counterSource=none; user: nothing works except
+login). Root causes fixed: (1) dashboard-live logged FAIL after
+the first ping, before the counter probe had completed — it now
+logs only after the first probe finishes (or a terminal status /
+25 s timeout), with ping avg/loss + gateway avg, plus a summary
+every ~30 s and on stop; (2) counter parsing mapped fields from
+constructor parameter names only and dropped rows whose names
+carried no counter meaning — it now uses the definition's
+`this.X` assignments and falls through to the confirmed
+positional orders (stPacketInfo bytes/packets, LANStats
+txPackets/txBytes/rxPackets/rxBytes); (3) one empty discovery
+disabled polling for the whole session — re-entry now re-probes
+(30 s guard); (4) wlaninfo could be misidentified/cached as WLAN
+Basic, blocking the Wi-Fi status fallback — status pages are
+rejected as config pages, wrong cached pages are evicted, and
+the fallback also runs when config pages parse to nothing.
+Fallback chain in order: wlaninfo stPacketInfo, ethinfo
+LANStats, waninfo PONPackageInfo (packets-only: packet rate
+shown, byte speed unavailable, never invented), each discovery
+attempt logged (page, HTTP status, body bytes, constructor
+names only, counters parsed, chosen source). Health semantics:
+Dashboard/Wi-Fi/Traffic log OK/WORKING only when key values are
+present (dashboard: internetUp known + WAN IP or optical Rx +
+device count; Wi-Fi: SSID + channel; traffic: counter source
+chosen), else FAILING with missing field names; presence details
+are booleans/counts only. Unconfirmed until on-device retest;
+the uploaded log will verify per-source.
+
 ## [1.8.0] — 2026-12-30
 
 Live dashboard stats, user request: download/upload speed in Mbps

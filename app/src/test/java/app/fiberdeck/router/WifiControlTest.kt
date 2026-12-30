@@ -422,4 +422,41 @@ class WifiControlTest {
         )
         assertNull(WifiControl.parseLoginPasswordForm(page))
     }
+
+    @Test
+    fun `wlaninfo status page is not wlan basic and parses security`() {
+        val statusPage = PanelWrite.parsePage(
+            "/html/status/wlaninfo.asp",
+            """
+            <html><body><div>WLAN Information</div>
+            <script>
+            function stWlan(domain,enable,name,ssid,BeaconType,BasicEncrypt,
+              BasicAuth,WPAEncrypt,WPAAuth,IEEE11iEncrypt,IEEE11iAuth,
+              WPAand11iEncrypt,WPAand11iAuth,Channel)
+            { this.domain=domain; this.enable=enable; this.ssid=ssid;
+              this.BeaconType=BeaconType; this.Channel=Channel; }
+            var w = new stWlan(
+              "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1",
+              "1","SSID1","HomeNet","11i","None","None","TKIP",
+              "PSKAuthentication","AES","PSKAuthentication","TKIPandAES",
+              "PSKAuthentication","6");
+            function stPacketInfo(domain,totalBytesSent,totalPacketsSent,
+              totalBytesReceived,totalPacketsReceived) {}
+            var p = new stPacketInfo(
+              "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.Stats",
+              "1000","10","3000","30");
+            </script></body></html>
+            """.trimIndent(),
+        )
+        // Misidentifying this as WLAN Basic blocked the status
+        // fallback and could be cached as the basic page.
+        assertFalse(WifiControl.isWlanBasicPage(statusPage))
+        val state = WifiControl.parseWlanStatus(
+            "/html/status/wlaninfo.asp", statusPage.html,
+        )!!
+        assertEquals("HomeNet", state.ssids[0].name)
+        assertEquals(6, state.ssids[0].channel)
+        assertEquals("PSKAuthentication", state.ssids[0].authMode)
+        assertEquals("AES", state.ssids[0].encryption)
+    }
 }

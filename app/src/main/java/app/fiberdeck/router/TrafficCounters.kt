@@ -27,8 +27,10 @@ data class TrafficCounter(
     /** Human label, e.g. "WAN (2_INTERNET_R_VID_200)", "SSID1", "LAN2". */
     val label: String,
     val scope: CounterScope,
-    val rxBytes: Long,
-    val txBytes: Long,
+    /** Null when the source exposes packets only (PONPackageInfo):
+     * byte speed is then unavailable, never invented. */
+    val rxBytes: Long?,
+    val txBytes: Long?,
     val rxPackets: Long? = null,
     val txPackets: Long? = null,
     /** Panel page the counter was read from. */
@@ -46,20 +48,72 @@ data class TrafficCounter(
 /** One probed page and what came of it, for the honest unavailable UI. */
 data class CheckedPage(val path: String, val outcome: String)
 
+/**
+ * One fallback-source attempt during counter discovery (v1.9.0):
+ * page, HTTP status, body size, constructor NAMES only, how many
+ * counters parsed. Logged verbatim (redacted by construction) so a
+ * "counterSource=none" report shows exactly which source failed why.
+ */
+data class CounterAttempt(
+    val page: String,
+    val httpCode: Int?,
+    val bodyBytes: Int,
+    val constructors: List<String>,
+    val countersParsed: Int,
+    val note: String,
+) {
+    fun detail(chosen: TrafficCounter?): String =
+        "page=$page http=${httpCode ?: "none"} bodyBytes=$bodyBytes " +
+            "constructors=${constructors.take(10).joinToString(",").ifEmpty { "none" }} " +
+            "counters=$countersParsed note=$note " +
+            "chosenSource=${chosen?.sourcePage ?: "none"} " +
+            "chosenConstructor=${chosen?.constructor ?: "none"} " +
+            "chosenBytes=${chosen?.rxBytes != null} " +
+            "chosenPackets=${chosen?.rxPackets != null}"
+}
+
 data class CounterProbeResult(
     val counters: List<TrafficCounter>,
     val checkedPages: List<CheckedPage>,
-    /** Pages that yielded at least one counter (poll only these). */
+    /** Pages to poll: byte-counter pages when any exist, else the
+     * packets-only page. Discovery attempts are not re-polled. */
     val counterPages: List<String>,
     val fetchedAtMillis: Long,
+    /** Per-source discovery attempts; empty for known-page poll reads. */
+    val attempts: List<CounterAttempt> = emptyList(),
+    /** True when this was a full fallback-chain discovery probe. */
+    val discovery: Boolean = false,
 ) {
     val hasCounters: Boolean get() = counters.isNotEmpty()
 
-    /** Preferred counter for the headline graph: WAN, then SSID, then LAN. */
+    /**
+     * Chosen counter, fallback order (v1.9.0): wlaninfo stPacketInfo,
+     * then ethinfo LANStats, then waninfo PONPackageInfo packets.
+     * Byte counters always beat packets-only. Within SSIDs the main
+     * SSID (index 1) wins; within LAN ports the busiest port wins
+     * (LAN1 is often the unused one).
+     */
     val primary: TrafficCounter?
-        get() = counters.firstOrNull { it.scope == CounterScope.WAN }
-            ?: counters.firstOrNull { it.scope == CounterScope.SSID }
-            ?: counters.firstOrNull()
+        get() {
+            fun sourceRank(c: TrafficCounter): Int = when {
+                c.sourcePage.contains("wlaninfo", true) -> 0
+                c.sourcePage.contains("ethinfo", true) -> 1
+                c.sourcePage.contains("waninfo", true) -> 2
+                else -> 3
+            }
+            return counters.sortedWith(
+                compareBy<TrafficCounter> { if (it.rxBytes != null) 0 else 1 }
+                    .thenBy { sourceRank(it) }
+                    .thenBy { if (it.id == "ssid:1") 0 else 1 }
+                    .thenByDescending {
+                        if (it.scope == CounterScope.LAN_PORT) {
+                            (it.rxBytes ?: 0L) + (it.txBytes ?: 0L)
+                        } else {
+                            0L
+                        }
+                    },
+            ).firstOrNull()
+        }
 }
 
 object TrafficCounters {
@@ -70,10 +124,16 @@ object TrafficCounters {
      * only fill gaps. Bounded so a probe stays a handful of page loads
      * on the single panel session.
      */
-    /** Device-confirmed counter pages only; no candidate probing. */
+    /**
+     * Device-confirmed counter pages only, in fallback order
+     * (v1.9.0): wlaninfo stPacketInfo (bytes+packets), ethinfo
+     * LANStats (bytes+packets), waninfo PONPackageInfo (packets
+     * only). No guessed candidate probing.
+     */
     val staticCandidates = listOf(
         "/html/status/wlaninfo.asp",
         "/html/status/ethinfo.asp",
+        "/html/status/waninfo.asp",
     )
 
     /** Keywords that mark a discovered link as worth probing for counters. */
@@ -86,6 +146,7 @@ object TrafficCounters {
         "waninfostats", "stpacketinfo", "packetinfo", "wanstats",
         "stwanstats", "trafficstats", "sttraffic", "ethstats",
         "wlanstats", "stethinfo", "stwlaninfo", "lanstats", "ststats",
+        "ponpackageinfo",
     )
 
     /**
@@ -97,9 +158,29 @@ object TrafficCounters {
      */
     fun parsePage(path: String, html: String): List<TrafficCounter> {
         val page = PanelWrite.parsePage(path, html)
+        // The constructor definition's `this.X = param` assignments are
+        // the authoritative field names; the parameter names alone may
+        // be abbreviated/generic on this firmware, in which case
+        // signature-only mapping found no byte fields and the counter
+        // silently vanished (v1.9.0 root-cause fix).
+        val definitions = Parsers.constructorDefinitions(html)
         val counters = mutableListOf<TrafficCounter>()
-        for (row in page.rows) {
-            counterFromRow(path, row)?.let { counters.add(it) }
+        for ((index, rawRow) in page.rows.withIndex()) {
+            val defFields = definitions.entries
+                .firstOrNull { it.key.equals(rawRow.constructor, true) }
+                ?.value
+            val row = if (defFields == null) {
+                rawRow
+            } else {
+                val merged = LinkedHashMap(rawRow.fields)
+                defFields.forEachIndexed { i, name ->
+                    if (name.isNotEmpty()) {
+                        rawRow.args.getOrNull(i)?.let { merged[name] = it }
+                    }
+                }
+                rawRow.copy(fields = merged)
+            }
+            counterFromRow(path, row, index)?.let { counters.add(it) }
         }
         if (counters.isEmpty()) {
             counterFromLabels(path, page.labelValues)?.let { counters.add(it) }
@@ -107,52 +188,120 @@ object TrafficCounters {
         return counters.distinctBy { it.id }
     }
 
-    private fun counterFromRow(path: String, row: PanelRow): TrafficCounter? {
+    private fun counterFromRow(
+        path: String,
+        row: PanelRow,
+        rowIndex: Int = 0,
+    ): TrafficCounter? {
         val fields = row.fields
         if (fields.isNotEmpty()) {
-            val rx = byteField(fields, rx = true) ?: return null
-            val tx = byteField(fields, rx = false) ?: return null
-            val (scope, id, label) = identify(row, path)
-            return TrafficCounter(
-                id = id,
-                label = label,
-                scope = scope,
-                rxBytes = rx,
-                txBytes = tx,
-                rxPackets = packetField(fields, rx = true),
-                txPackets = packetField(fields, rx = false),
-                sourcePage = path,
-                constructor = row.constructor,
-            )
+            val rxBytes = byteField(fields, rx = true)
+            val txBytes = byteField(fields, rx = false)
+            val rxPackets = packetField(fields, rx = true)
+            val txPackets = packetField(fields, rx = false)
+            if (rxBytes != null && txBytes != null) {
+                val (scope, id, label) = identify(row, path, rowIndex)
+                return TrafficCounter(
+                    id = id,
+                    label = label,
+                    scope = scope,
+                    rxBytes = rxBytes,
+                    txBytes = txBytes,
+                    rxPackets = rxPackets,
+                    txPackets = txPackets,
+                    sourcePage = path,
+                    constructor = row.constructor,
+                )
+            }
+            // Packets-only source (waninfo PONPackageInfo): a real
+            // counter for packet rate; byte speed stays unavailable.
+            if (rxPackets != null && txPackets != null &&
+                knownCounterConstructors.any {
+                    row.constructor.contains(it, ignoreCase = true)
+                }
+            ) {
+                val (scope, id, label) = identify(row, path, rowIndex)
+                return TrafficCounter(
+                    id = id,
+                    label = label,
+                    scope = scope,
+                    rxBytes = null,
+                    txBytes = null,
+                    rxPackets = rxPackets,
+                    txPackets = txPackets,
+                    sourcePage = path,
+                    constructor = row.constructor,
+                )
+            }
+            // Fields exist but name no counters (abbreviated params):
+            // fall through to the confirmed positional mapping instead
+            // of dropping the row (v1.9.0).
         }
-        // No signature: only trust position for constructors known to be
-        // counter rows, and say the mapping is assumed.
         if (knownCounterConstructors.none {
                 row.constructor.contains(it, ignoreCase = true)
             }
         ) {
             return null
         }
-        val numbers = row.args.mapNotNull { arg ->
-            arg.trim().takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
-                ?.toLongOrNull()
+        // Confirmed positional orders on the plain HG8245. The domain
+        // argument, when present, is args[0]; numeric values follow.
+        val offset = if (row.domain != null) 1 else 0
+        fun num(i: Int): Long? =
+            row.args.getOrNull(offset + i)?.let { parseCounterValue(it) }
+        val name = row.constructor.lowercase()
+        val (scope, id, label) = identify(row, path, rowIndex)
+        return when {
+            // stPacketInfo(domain,totalBytesSent,totalPacketsSent,
+            //   totalBytesReceived,totalPacketsReceived)
+            name.contains("stpacketinfo") -> {
+                val txB = num(0) ?: return null
+                val rxB = num(2) ?: return null
+                TrafficCounter(
+                    id, label, scope, rxB, txB,
+                    rxPackets = num(3), txPackets = num(1),
+                    sourcePage = path, constructor = row.constructor,
+                    mappingAssumed = true,
+                )
+            }
+            // LANStats(domain,txPackets,txBytes,rxPackets,rxBytes)
+            name.contains("lanstats") -> {
+                val txB = num(1) ?: return null
+                val rxB = num(3) ?: return null
+                TrafficCounter(
+                    id, label, scope, rxB, txB,
+                    rxPackets = num(2), txPackets = num(0),
+                    sourcePage = path, constructor = row.constructor,
+                    mappingAssumed = true,
+                )
+            }
+            // PONPackageInfo(_,PacketsSent,PacketsReceived): packets only.
+            name.contains("ponpackage") -> {
+                val txP = num(0) ?: return null
+                val rxP = num(1) ?: return null
+                TrafficCounter(
+                    id, label, scope, null, null,
+                    rxPackets = rxP, txPackets = txP,
+                    sourcePage = path, constructor = row.constructor,
+                    mappingAssumed = true,
+                )
+            }
+            else -> {
+                val numbers = row.args.drop(offset).mapNotNull {
+                    parseCounterValue(it)
+                }
+                if (numbers.size < 2) return null
+                // TR-098 WAN Stats order: BytesSent, BytesReceived,
+                // PacketsSent, PacketsReceived (MEDIUM; disclosed).
+                TrafficCounter(
+                    id, label, scope,
+                    rxBytes = numbers[1], txBytes = numbers[0],
+                    rxPackets = numbers.getOrNull(3),
+                    txPackets = numbers.getOrNull(2),
+                    sourcePage = path, constructor = row.constructor,
+                    mappingAssumed = true,
+                )
+            }
         }
-        if (numbers.size < 2) return null
-        // TR-098 WAN Stats order: BytesSent, BytesReceived,
-        // PacketsSent, PacketsReceived (MEDIUM; disclosed in UI).
-        val (scope, id, label) = identify(row, path)
-        return TrafficCounter(
-            id = id,
-            label = label,
-            scope = scope,
-            rxBytes = numbers[1],
-            txBytes = numbers[0],
-            rxPackets = numbers.getOrNull(3),
-            txPackets = numbers.getOrNull(2),
-            sourcePage = path,
-            constructor = row.constructor,
-            mappingAssumed = true,
-        )
     }
 
     private val rxWords = listOf("rx", "receive", "received", "down", "incoming", "inbyte", "bytesin")
@@ -191,8 +340,13 @@ object TrafficCounters {
     /** Counter values arrive as plain integers, sometimes quoted/grouped. */
     fun parseCounterValue(raw: String?): Long? {
         if (raw.isNullOrBlank()) return null
-        val cleaned = raw.trim().replace(",", "").replace(" ", "")
+        val cleaned = raw.trim().trim('\'', '"')
+            .replace(",", "").replace(" ", "")
         cleaned.toLongOrNull()?.takeIf { it >= 0 }?.let { return it }
+        // Integral decimal form ("12345.0") seen on some firmware.
+        cleaned.toDoubleOrNull()
+            ?.takeIf { it >= 0 && it == kotlin.math.floor(it) }
+            ?.let { return it.toLong() }
         // Hex form seen on some firmware ("0x1A2B3C4D").
         if (cleaned.startsWith("0x", ignoreCase = true)) {
             return cleaned.substring(2).toLongOrNull(16)?.takeIf { it >= 0 }
@@ -204,7 +358,11 @@ object TrafficCounters {
     private fun identify(
         row: PanelRow,
         path: String,
+        rowIndex: Int = 0,
     ): Triple<CounterScope, String, String> {
+        if (row.constructor.contains("PONPackage", ignoreCase = true)) {
+            return Triple(CounterScope.WAN, "wan:pon", "WAN (PON packets)")
+        }
         val domain = row.domain.orEmpty()
         val nameArg = row.args.firstOrNull { arg ->
             // The Domain arg itself contains "InternetGatewayDevice",

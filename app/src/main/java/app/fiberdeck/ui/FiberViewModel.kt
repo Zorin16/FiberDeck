@@ -7,6 +7,9 @@ import app.fiberdeck.BuildConfig
 import app.fiberdeck.data.ActionLogEntry
 import app.fiberdeck.data.ActionLogLogic
 import app.fiberdeck.data.ActionLogStore
+import app.fiberdeck.data.DashboardPresence
+import app.fiberdeck.data.TrafficPresence
+import app.fiberdeck.data.WifiPresence
 import app.fiberdeck.data.AppLock
 import app.fiberdeck.data.LogFeature
 import app.fiberdeck.data.LiveRates
@@ -235,6 +238,10 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
     private var pingJob: kotlinx.coroutines.Job? = null
     private var dashboardLiveJob: kotlinx.coroutines.Job? = null
     private var dashboardLiveLogged = false
+    private var dashboardLiveStartedAtMillis = 0L
+    private var dashboardLiveStopSummaryPending = false
+    /** Last discovery probe that found no counters (re-probe guard). */
+    private var lastEmptyProbeAtMillis = 0L
     private var logUploadJob: kotlinx.coroutines.Job? = null
     /** Pages known to carry counters; null = not probed, empty = none. */
     private var counterPages: List<String>? = null
@@ -347,10 +354,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                     LogFeature.LOGIN, true, "connect",
                     "login + dashboard snapshot ok",
                 )
-                logAction(
-                    LogFeature.DASHBOARD, true, "load",
-                    "dashboard snapshot loaded",
-                )
+                logDashboard(snapshot, "load")
                 saveWidgetSnapshot(snapshot)
                 recordCountersOnce()
                 loadControlState(light = true)
@@ -403,10 +407,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                         } ?: state.selectedDevice,
                     )
                 }
-                logAction(
-                    LogFeature.DASHBOARD, true, "refresh",
-                    "dashboard refresh ok",
-                )
+                logDashboard(snapshot, "refresh")
                 saveWidgetSnapshot(snapshot)
                 recordCountersOnce()
                 loadControlState(light = true)
@@ -726,6 +727,47 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         scheduleLogUpload()
     }
 
+    /** Value-presence verdict for a dashboard snapshot (v1.9.0). */
+    private fun dashboardPresence(snapshot: RouterSnapshot): DashboardPresence {
+        val wan = snapshot.internetWan
+        return DashboardPresence(
+            wanIp = wan?.ipAddress != null,
+            gateway = wan?.gateway != null,
+            dns = wan?.dnsServers?.isNotEmpty() == true,
+            opticalRx = (snapshot.optical as? PageResult.Ok)
+                ?.value?.rxPowerDbm != null,
+            model = (snapshot.deviceInfo as? PageResult.Ok)
+                ?.value?.productName != null,
+            devicesOnline = snapshot.onlineDeviceCount,
+            internetUp = wan?.status?.let { wan.isConnected },
+        )
+    }
+
+    private fun logDashboard(snapshot: RouterSnapshot, stage: String) {
+        val presence = dashboardPresence(snapshot)
+        logAction(
+            LogFeature.DASHBOARD, presence.working, stage, presence.detail(),
+        )
+    }
+
+    private fun wifiPresence(state: WifiLoadState): WifiPresence {
+        val wlan = (state.wlan as? PageResult.Ok)?.value
+        val ssids = wlan?.ssids.orEmpty()
+        return WifiPresence(
+            ssidPresent = ssids.any { !it.name.isNullOrBlank() },
+            channelPresent = wlan?.channel != null ||
+                ssids.any { it.channel != null },
+            securityPresent = ssids.any {
+                !it.beaconType.isNullOrBlank() ||
+                    !it.authMode.isNullOrBlank() ||
+                    !it.encryption.isNullOrBlank()
+            },
+            enabledKnown = wlan?.radioEnabled != null ||
+                ssids.any { it.enabled != null },
+            ssidCount = ssids.size,
+        )
+    }
+
     fun setAutoSendLogs(enabled: Boolean) {
         settingsStore.autoSendLogs = enabled
         _state.update { it.copy(autoSendLogs = enabled) }
@@ -820,7 +862,11 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val wifi = current.loadWifiState()
-                logAction(LogFeature.WIFI, true, "load", "Wi-Fi state loaded")
+                val presence = wifiPresence(wifi)
+                logAction(
+                    LogFeature.WIFI, presence.working, "load",
+                    presence.detail(),
+                )
                 _state.update { it.copy(wifiLoading = false, wifiState = wifi) }
                 refreshDiagnostics()
             } catch (e: RouterException) {
@@ -1240,10 +1286,12 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
 
     fun appWentToBackground() {
         backgroundedAtMillis = System.currentTimeMillis()
-        scheduleLogUpload(immediate = true)
         // No background polling: live traffic stops with the UI.
+        // Stop first so the dashboard-live stop summary is in the
+        // log before the background upload flush reads it.
         stopDashboardLive()
         stopTrafficPolling()
+        scheduleLogUpload(immediate = true)
     }
 
     fun appCameToForeground() {
@@ -1324,14 +1372,23 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val result = current.probeTrafficCounters()
+                applyCounterResult(result, polling = trafficJob?.isActive == true)
+                val chosen = result.primary
+                val presence = TrafficPresence(
+                    counterChosen = chosen != null,
+                    byteCounters = chosen?.rxBytes != null,
+                    packetCounters = chosen?.rxPackets != null,
+                )
                 logAction(
                     LogFeature.TRAFFIC,
-                    result.counters.isNotEmpty(),
+                    presence.working,
                     "probe",
                     "counters=${result.counters.size} " +
-                        "checkedPages=${result.checkedPages.size}",
+                        "checkedPages=${result.checkedPages.size} " +
+                        "counterSource=${chosen?.sourcePage ?: "none"} " +
+                        "constructor=${chosen?.constructor ?: "none"} " +
+                        presence.detail(),
                 )
-                applyCounterResult(result, polling = trafficJob?.isActive == true)
             } catch (e: RouterException) {
                 applyTrafficError(e)
             } catch (e: Exception) {
@@ -1356,6 +1413,15 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
     fun startTrafficPolling() {
         val current = client ?: return
         if (trafficJob?.isActive == true) return
+        // One empty discovery must not disable live counters for the
+        // whole session (v1.9.0): a fresh entry re-probes the
+        // fallback chain, guarded so tab-flipping cannot storm the
+        // panel (at most one re-probe per 30 s after an empty one).
+        if (counterPages?.isEmpty() == true &&
+            System.currentTimeMillis() - lastEmptyProbeAtMillis > 30_000
+        ) {
+            counterPages = null
+        }
         _state.update { it.copy(traffic = it.traffic.copy(polling = true)) }
         trafficJob = viewModelScope.launch {
             try {
@@ -1439,18 +1505,23 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun startDashboardLive() {
         if (dashboardLiveJob?.isActive == true) return
+        dashboardLiveLogged = false
+        dashboardLiveStopSummaryPending = true
+        dashboardLiveStartedAtMillis = System.currentTimeMillis()
         startTrafficPolling()
         _state.update {
             it.copy(dashboardLive = it.dashboardLive.copy(running = true))
         }
         dashboardLiveJob = viewModelScope.launch {
             var sequence = _state.value.dashboardLive.internetSamples.size
+            var cycles = 0
             while (true) {
                 val gateway = _state.value.host
                 val (internetMethod, internetMs) =
                     pingEngine.pingOnce("1.1.1.1")
                 val (gatewayMethod, gatewayMs) = pingEngine.pingOnce(gateway)
                 sequence++
+                cycles++
                 _state.update { state ->
                     val live = state.dashboardLive
                     state.copy(
@@ -1469,26 +1540,75 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 if (!dashboardLiveLogged) {
-                    dashboardLiveLogged = true
-                    val counter = _state.value.traffic.selected
-                    logAction(
-                        LogFeature.TRAFFIC,
-                        counter != null,
-                        "dashboard-live",
-                        "counterSource=${counter?.sourcePage ?: "none"} " +
-                            "constructor=${counter?.constructor ?: "none"} " +
-                            "scope=${counter?.scope?.name ?: "none"} " +
-                            "packets=${counter?.rxPackets != null} " +
-                            "pingInternet=${internetMethod.name} " +
-                            "pingGateway=${gatewayMethod.name}",
-                    )
+                    // Log only after the first counter probe completes
+                    // (v1.9.0 race fix: the first ping used to win and
+                    // log counterSource=none FAIL before wlaninfo /
+                    // ethinfo had even answered). A terminal traffic
+                    // status or a 25 s timeout also completes it; the
+                    // periodic summary corrects health afterwards.
+                    val traffic = _state.value.traffic
+                    val probeDone =
+                        (traffic.lastReadAtMillis ?: 0L) >=
+                            dashboardLiveStartedAtMillis ||
+                            traffic.status == TrafficStatus.UNAVAILABLE ||
+                            traffic.status == TrafficStatus.SESSION_EXPIRED ||
+                            traffic.status == TrafficStatus.UNREACHABLE ||
+                            traffic.status == TrafficStatus.ERROR
+                    val timedOut = System.currentTimeMillis() -
+                        dashboardLiveStartedAtMillis > 25_000
+                    if (probeDone || timedOut) {
+                        dashboardLiveLogged = true
+                        logDashboardLiveSummary("dashboard-live")
+                    }
+                } else if (cycles % 15 == 0) {
+                    // ~30 s periodic summary, not every 2 s.
+                    logDashboardLiveSummary("dashboard-live-summary")
                 }
                 kotlinx.coroutines.delay(2_000)
             }
         }
     }
 
+    /**
+     * One dashboard-live summary entry: chosen counter source plus
+     * rolling ping avg/loss and gateway avg. OK only when a counter
+     * source is chosen; otherwise FAIL naming the missing field.
+     */
+    private fun logDashboardLiveSummary(stage: String) {
+        val counter = _state.value.traffic.selected
+        val live = _state.value.dashboardLive
+        val internet = LiveStatsLogic.rollingPing(live.internetSamples)
+        val gatewayStats = LiveStatsLogic.rollingPing(live.gatewaySamples)
+        val presence = TrafficPresence(
+            counterChosen = counter != null,
+            byteCounters = counter?.rxBytes != null,
+            packetCounters = counter?.rxPackets != null,
+        )
+        fun fmt(value: Double?): String =
+            value?.let { "%.1f".format(it) } ?: "unknown"
+        logAction(
+            LogFeature.TRAFFIC,
+            presence.working,
+            stage,
+            "counterSource=${counter?.sourcePage ?: "none"} " +
+                "constructor=${counter?.constructor ?: "none"} " +
+                "scope=${counter?.scope?.name ?: "none"} " +
+                "trafficStatus=${_state.value.traffic.status.name} " +
+                presence.detail() + " " +
+                "pingAvgMs=${fmt(internet.avgMs)} " +
+                "pingLossPercent=${fmt(
+                    if (internet.sent == 0) null else internet.lossPercent,
+                )} " +
+                "pingSent=${internet.sent} pingReceived=${internet.received} " +
+                "gatewayAvgMs=${fmt(gatewayStats.avgMs)} " +
+                "pingInternet=${live.internetMethod?.name ?: "unknown"} " +
+                "pingGateway=${live.gatewayMethod?.name ?: "unknown"}",
+        )
+    }
+
     fun stopDashboardLive() {
+        val wasRunning = dashboardLiveJob?.isActive == true ||
+            _state.value.dashboardLive.running
         dashboardLiveJob?.cancel()
         dashboardLiveJob = null
         stopTrafficPolling()
@@ -1498,6 +1618,12 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                     dashboardLive = it.dashboardLive.copy(running = false),
                 )
             }
+        }
+        if (wasRunning && dashboardLiveStopSummaryPending &&
+            _state.value.dashboardLive.internetSamples.isNotEmpty()
+        ) {
+            dashboardLiveStopSummaryPending = false
+            logDashboardLiveSummary("dashboard-live-stop")
         }
     }
 
@@ -1539,6 +1665,19 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun applyCounterResult(result: CounterProbeResult, polling: Boolean) {
         counterPages = result.counterPages
+        if (result.discovery && !result.hasCounters) {
+            lastEmptyProbeAtMillis = result.fetchedAtMillis
+        }
+        if (result.discovery) {
+            // Per-source attempt evidence (INFO: health is decided by
+            // the probe / dashboard-live verdict that follows).
+            for (attempt in result.attempts) {
+                logAction(
+                    LogFeature.TRAFFIC, null, "counter-probe",
+                    attempt.detail(result.primary),
+                )
+            }
+        }
         usageStore.record(result)
         val previous = previousCounters
         val previousAt = previousReadAtMillis
@@ -1554,12 +1693,22 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
             val before = previous[selected.id]
             if (before != null) {
                 val elapsed = result.fetchedAtMillis - previousAt
-                downBps = TrafficCounters.rateBytesPerSecond(
-                    TrafficCounters.diff(before.rxBytes, selected.rxBytes), elapsed,
-                )
-                upBps = TrafficCounters.rateBytesPerSecond(
-                    TrafficCounters.diff(before.txBytes, selected.txBytes), elapsed,
-                )
+                downBps = if (before.rxBytes != null && selected.rxBytes != null) {
+                    TrafficCounters.rateBytesPerSecond(
+                        TrafficCounters.diff(before.rxBytes, selected.rxBytes),
+                        elapsed,
+                    )
+                } else {
+                    null
+                }
+                upBps = if (before.txBytes != null && selected.txBytes != null) {
+                    TrafficCounters.rateBytesPerSecond(
+                        TrafficCounters.diff(before.txBytes, selected.txBytes),
+                        elapsed,
+                    )
+                } else {
+                    null
+                }
                 liveRates = LiveStatsLogic.rates(before, selected, elapsed)
                 if (downBps != null && upBps != null && elapsed in 500..10_000) {
                     history = (history + RatePoint(

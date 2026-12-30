@@ -220,6 +220,21 @@ object WifiControl {
      */
     fun isWlanBasicPage(page: PanelPage): Boolean {
         if (isMacFilterPage(page)) return false
+        // The confirmed status page carries WLANConfiguration rows
+        // (stWlan/stPacketInfo) but no config controls; identifying
+        // it as WLAN Basic blocked the read-only status fallback
+        // and could be cached as the basic page (v1.9.0).
+        if (page.path.contains("wlaninfo", ignoreCase = true)) return false
+        if (page.rows.any {
+                it.constructor.contains("stPacketInfo", true) ||
+                    it.constructor.contains("stAssociatedDevice", true)
+            } && page.writeFieldHints.keys.none {
+                it.contains("KeyPassphrase", true) ||
+                    it.contains("BeaconType", true)
+            }
+        ) {
+            return false
+        }
         val hints = page.writeFieldHints.keys
         val strong = hasWlanTree(page) ||
             hints.any { it.contains("KeyPassphrase", true) } ||
@@ -400,10 +415,14 @@ object WifiControl {
             authMode = rowValue(
                 row, "IEEE11iAuthenticationMode", "WPAAuthenticationMode",
                 "AuthenticationMode", "AuthMode",
+                // Confirmed stWlan short names (wlaninfo.asp).
+                "IEEE11iAuth", "WPAAuth", "BasicAuth", "WPAand11iAuth",
             ),
             encryption = rowValue(
                 row, "IEEE11iEncryptionModes", "WPAEncryptionModes",
                 "EncryptionModes", "EncryptionMode", "Encryption",
+                "IEEE11iEncrypt", "WPAEncrypt", "BasicEncrypt",
+                "WPAand11iEncrypt",
             ),
             password = null,
             passwordDomain = null,

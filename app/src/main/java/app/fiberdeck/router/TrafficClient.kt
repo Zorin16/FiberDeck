@@ -1,15 +1,17 @@
 package app.fiberdeck.router
 
 /**
- * Traffic-counter probing on the panel session (Batch 4).
+ * Traffic-counter probing on the panel session (Batch 4, v1.9.0).
  *
- * Discovery order: pages the panel's own menu linked to (keyword match)
- * first, then static family candidates — bounded, sequential, on the
- * single session. Once pages that carry counters are known, polling
- * re-reads only those pages (~every 2 s while the Traffic screen is
- * visible; the ViewModel owns that lifecycle and stops on leave /
- * background / error). Polling never re-logs in after session expiry:
- * it stops and reports, instead of kicking a browser session.
+ * Discovery tries the confirmed counter pages in fallback order —
+ * wlaninfo stPacketInfo, ethinfo LANStats, waninfo PONPackageInfo
+ * (packets only) — sequential and paced on the single session, and
+ * records a per-source attempt (page, HTTP status, body bytes,
+ * constructor names only, counters parsed) for the action log.
+ * Polling re-reads only the chosen counter pages (byte-counter
+ * pages when any exist, else the packets-only page). One silent
+ * re-login on session expiry for discovery reads; polling never
+ * re-logs in and never resends anything (reads only).
  */
 
 
@@ -36,30 +38,49 @@ private fun probeLocked(
     session: RouterClient.PanelSession,
     knownPages: List<String>?,
 ): CounterProbeResult {
-    val candidates: List<String> = if (knownPages != null) {
-        knownPages
-    } else {
-        // Known-good pages only (stPacketInfo + LANStats). Probing
-        // guessed candidates killed the session in v1.4.0.
-        TrafficCounters.staticCandidates
-    }
+    val discovery = knownPages == null
+    val candidates: List<String> = knownPages
+        ?: TrafficCounters.staticCandidates
     val counters = mutableListOf<TrafficCounter>()
     val checked = mutableListOf<CheckedPage>()
-    val counterPages = mutableListOf<String>()
+    val attempts = mutableListOf<CounterAttempt>()
     for (path in candidates) {
         // SessionExpired / Unreachable abort the probe: the caller shows
         // that state rather than a misleading "no counters" verdict.
         val (code, body) = session.fetchRaw(path)
+        val constructors = Parsers.jsObjects(body)
+            .map { it.constructor }.distinct()
         when {
-            code == 404 || body.isBlank() ->
+            code == 404 || body.isBlank() -> {
                 checked.add(CheckedPage(path, "not present on this firmware"))
-            code !in 200..299 ->
+                attempts.add(
+                    CounterAttempt(
+                        path, code, body.toByteArray(Charsets.UTF_8).size,
+                        constructors, 0, "not-present",
+                    ),
+                )
+            }
+            code !in 200..299 -> {
                 checked.add(CheckedPage(path, "router answered HTTP $code"))
+                attempts.add(
+                    CounterAttempt(
+                        path, code, body.toByteArray(Charsets.UTF_8).size,
+                        constructors, 0, "http-error",
+                    ),
+                )
+            }
             else -> {
                 val found = TrafficCounters.parsePage(path, body)
+                attempts.add(
+                    CounterAttempt(
+                        path, code, body.toByteArray(Charsets.UTF_8).size,
+                        constructors, found.size,
+                        if (found.isEmpty()) "no-counters-parsed" else "ok",
+                    ),
+                )
                 if (found.isEmpty()) {
                     checked.add(
-                        CheckedPage(path, "loaded, but no byte counters on it"),
+                        CheckedPage(path, "loaded, but no counters on it"),
                     )
                 } else {
                     checked.add(
@@ -68,16 +89,26 @@ private fun probeLocked(
                             "counters found (${found.joinToString { it.label }})",
                         ),
                     )
-                    counterPages.add(path)
                     counters.addAll(found)
                 }
             }
         }
     }
+    val distinct = counters.distinctBy { it.id }
+    // Poll byte-counter pages when any exist; the packets-only PON
+    // page is only polled when it is the sole source, so the old
+    // panel is not asked for a third page every 2 s for nothing.
+    val bytePages = distinct.filter { it.rxBytes != null }
+        .map { it.sourcePage }.distinct()
+    val counterPages = bytePages.ifEmpty {
+        distinct.map { it.sourcePage }.distinct()
+    }
     return CounterProbeResult(
-        counters = counters.distinctBy { it.id },
+        counters = distinct,
         checkedPages = checked,
         counterPages = counterPages,
         fetchedAtMillis = System.currentTimeMillis(),
+        attempts = if (discovery) attempts else emptyList(),
+        discovery = discovery,
     )
 }

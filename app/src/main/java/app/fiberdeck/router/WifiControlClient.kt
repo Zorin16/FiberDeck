@@ -204,7 +204,7 @@ suspend fun RouterClient.loadWifiState(): WifiLoadState =
         // Read-only status fallback (confirmed V1R006 wlaninfo.asp):
         // SSID/enable/channel/security display even when the config
         // page has not been identified in the menu yet.
-        val statusState = if (basic.page == null && advanced.page == null) {
+        fun statusFallback(): WlanState? =
             session.candidatesFor(
                 listOf("wlaninfo"),
                 listOf("/html/status/wlaninfo.asp"),
@@ -217,10 +217,19 @@ suspend fun RouterClient.loadWifiState(): WifiLoadState =
                     WifiControl.parseWlanStatus(path, body)
                 }
             }
+        // Also fall back when config pages were found but parsed to
+        // no SSID/radio values (misidentified or unreadable shape):
+        // showing real status values beats an Unparsed dead end.
+        val configState = if (basic.page != null || advanced.page != null) {
+            WifiControl.parseWlanState(basic.page, advanced.page)
+                .takeIf { it.ssids.isNotEmpty() || it.radioEnabled != null }
         } else {
             null
         }
-        val wlan: PageResult<WlanState> = if (statusState != null) {
+        val statusState = if (configState == null) statusFallback() else null
+        val wlan: PageResult<WlanState> = if (configState != null) {
+            PageResult.Ok(configState)
+        } else if (statusState != null) {
             PageResult.Ok(statusState)
         } else if (basic.page == null && advanced.page == null) {
             PageResult.Unavailable(
@@ -230,8 +239,7 @@ suspend fun RouterClient.loadWifiState(): WifiLoadState =
                     "the panel menu.",
             )
         } else {
-            val state = WifiControl.parseWlanState(basic.page, advanced.page)
-            if (state.ssids.isEmpty() && state.radioEnabled == null) {
+            run {
                 PageResult.Unparsed(
                     "A WLAN page loaded but FiberDeck could not read any " +
                         "SSID or radio state from it on this firmware yet, " +
@@ -239,8 +247,6 @@ suspend fun RouterClient.loadWifiState(): WifiLoadState =
                         "router panel (WLAN menu) until an on-device " +
                         "capture confirms the page format.",
                 )
-            } else {
-                PageResult.Ok(state)
             }
         }
         WifiLoadState(

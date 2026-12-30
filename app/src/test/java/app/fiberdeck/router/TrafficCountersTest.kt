@@ -189,4 +189,164 @@ class TrafficCountersTest {
             ),
         )
     }
+
+    @Test
+    fun realStPacketInfoShapeWithThisAssignments() {
+        val html = """
+            <script>
+            function stPacketInfo(domain,totalBytesSent,totalPacketsSent,
+              totalBytesReceived,totalPacketsReceived)
+            { this.domain=domain; this.totalBytesSent=totalBytesSent;
+              this.totalPacketsSent=totalPacketsSent;
+              this.totalBytesReceived=totalBytesReceived;
+              this.totalPacketsReceived=totalPacketsReceived; }
+            var p = new stPacketInfo(
+              "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.Stats",
+              "1000","10","3000","30");
+            </script>
+        """.trimIndent()
+        val c = TrafficCounters.parsePage("/html/status/wlaninfo.asp", html).single()
+        assertEquals(3_000L, c.rxBytes)
+        assertEquals(1_000L, c.txBytes)
+        assertEquals(30L, c.rxPackets)
+        assertEquals(10L, c.txPackets)
+        assertEquals("ssid:1", c.id)
+    }
+
+    @Test
+    fun abbreviatedParamsFallThroughToConfirmedPositionalOrder() {
+        // Parameter names carry no counter meaning; this.* names do.
+        val html = """
+            <script>
+            function stPacketInfo(a,b,c,d,e)
+            { this.domain=a; this.totalBytesSent=b;
+              this.totalPacketsSent=c; this.totalBytesReceived=d;
+              this.totalPacketsReceived=e; }
+            var p = new stPacketInfo(
+              "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.Stats",
+              "1000","10","3000","30");
+            function LANStats(a,b,c,d,e)
+            { this.domain=a; this.txPackets=b; this.txBytes=c;
+              this.rxPackets=d; this.rxBytes=e; }
+            var e2 = new LANStats(
+              "InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.2.Stats",
+              "11","2000","22","4000");
+            </script>
+        """.trimIndent()
+        val wlan = TrafficCounters.parsePage("/html/status/wlaninfo.asp", html)
+        assertEquals(3_000L, wlan.single().rxBytes)
+        assertEquals(1_000L, wlan.single().txBytes)
+        val eth = TrafficCounters.parsePage("/html/status/ethinfo.asp", html)
+            .first { it.constructor == "LANStats" }
+        assertEquals(4_000L, eth.rxBytes)
+        assertEquals(2_000L, eth.txBytes)
+        assertEquals(22L, eth.rxPackets)
+        assertEquals(11L, eth.txPackets)
+    }
+
+    @Test
+    fun noSignatureUsesConfirmedPositionalOrdersNotTr098() {
+        val wlan = TrafficCounters.parsePage(
+            "/html/status/wlaninfo.asp",
+            """<script>var p = new stPacketInfo(
+              "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.Stats",
+              "1000","10","3000","30");</script>""",
+        ).single()
+        // BytesSent, PacketsSent, BytesReceived, PacketsReceived.
+        assertEquals(3_000L, wlan.rxBytes)
+        assertEquals(1_000L, wlan.txBytes)
+        assertEquals(30L, wlan.rxPackets)
+        assertEquals(10L, wlan.txPackets)
+        assertTrue(wlan.mappingAssumed)
+
+        val eth = TrafficCounters.parsePage(
+            "/html/status/ethinfo.asp",
+            """<script>var e = new LANStats(
+              "InternetGatewayDevice.LANDevice.1.LANEthernetInterfaceConfig.1.Stats",
+              "11","2000","22","4000");</script>""",
+        ).single()
+        // txPackets, txBytes, rxPackets, rxBytes.
+        assertEquals(4_000L, eth.rxBytes)
+        assertEquals(2_000L, eth.txBytes)
+        assertEquals(22L, eth.rxPackets)
+        assertEquals(11L, eth.txPackets)
+    }
+
+    @Test
+    fun ponPackageInfoIsPacketsOnlyCounter() {
+        val html = """
+            <script>
+            function PONPackageInfo(x,PacketsSent,PacketsReceived)
+            { this.PacketsSent=PacketsSent;
+              this.PacketsReceived=PacketsReceived; }
+            var p = new PONPackageInfo("x","690371","1814469");
+            </script>
+        """.trimIndent()
+        val c = TrafficCounters.parsePage("/html/status/waninfo.asp", html).single()
+        assertEquals(CounterScope.WAN, c.scope)
+        assertEquals("wan:pon", c.id)
+        assertNull(c.rxBytes)
+        assertNull(c.txBytes)
+        assertEquals(1_814_469L, c.rxPackets)
+        assertEquals(690_371L, c.txPackets)
+
+        // And without any signature/definition on the page.
+        val bare = TrafficCounters.parsePage(
+            "/html/status/waninfo.asp",
+            """<script>var p = new PONPackageInfo("x","100","200");</script>""",
+        ).single()
+        assertNull(bare.rxBytes)
+        assertEquals(200L, bare.rxPackets)
+        assertEquals(100L, bare.txPackets)
+    }
+
+    @Test
+    fun primaryFollowsFallbackOrderAndBytesBeatPackets() {
+        fun counter(
+            id: String, page: String, scope: CounterScope,
+            rx: Long?, tx: Long?,
+        ) = TrafficCounter(
+            id, id, scope, rx, tx, 1L, 1L, page, "ctor",
+        )
+        val pon = counter(
+            "wan:pon", "/html/status/waninfo.asp", CounterScope.WAN, null, null,
+        )
+        val eth = counter(
+            "lan:1", "/html/status/ethinfo.asp", CounterScope.LAN_PORT, 5L, 5L,
+        )
+        val wlan = counter(
+            "ssid:1", "/html/status/wlaninfo.asp", CounterScope.SSID, 5L, 5L,
+        )
+        fun primaryOf(vararg cs: TrafficCounter) = CounterProbeResult(
+            cs.toList(), emptyList(), emptyList(), 0L,
+        ).primary
+        assertEquals("ssid:1", primaryOf(pon, eth, wlan)?.id)
+        assertEquals("lan:1", primaryOf(pon, eth)?.id)
+        assertEquals("wan:pon", primaryOf(pon)?.id)
+        assertNull(primaryOf())
+        // Fallback chain order is the confirmed page order.
+        assertEquals(
+            listOf(
+                "/html/status/wlaninfo.asp",
+                "/html/status/ethinfo.asp",
+                "/html/status/waninfo.asp",
+            ),
+            TrafficCounters.staticCandidates,
+        )
+    }
+
+    @Test
+    fun attemptDetailCarriesEvidenceWithoutValues() {
+        val attempt = CounterAttempt(
+            "/html/status/wlaninfo.asp", 200, 12_345,
+            listOf("stWlan", "stPacketInfo"), 1, "ok",
+        )
+        val detail = attempt.detail(null)
+        assertTrue(detail.contains("page=/html/status/wlaninfo.asp"))
+        assertTrue(detail.contains("http=200"))
+        assertTrue(detail.contains("bodyBytes=12345"))
+        assertTrue(detail.contains("constructors=stWlan,stPacketInfo"))
+        assertTrue(detail.contains("counters=1"))
+        assertTrue(detail.contains("chosenSource=none"))
+    }
 }

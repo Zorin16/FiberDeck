@@ -792,3 +792,39 @@ router value on this firmware: it is measured from ping probes
 window, sent vs replies). ICMP via `/system/bin/ping -c 1 -W 1` when
 available, else TCP-connect timing; the method is labelled in the UI
 and recorded in diagnostics with the counter source page/constructor.
+
+## Live counters + health semantics (v1.9.0)
+
+Counter discovery fallback order, confirmed pages only, paced
+250 ms, one silent re-login on session expiry for discovery
+reads, polling never re-logs in, writes never resent:
+1. `/html/status/wlaninfo.asp` —
+   `stPacketInfo(domain,totalBytesSent,totalPacketsSent,totalBytesReceived,totalPacketsReceived)`
+2. `/html/status/ethinfo.asp` —
+   `LANStats(domain,txPackets,txBytes,rxPackets,rxBytes)`
+3. `/html/status/waninfo.asp` —
+   `PONPackageInfo(_,PacketsSent,PacketsReceived)` (packets only;
+   byte speed is unavailable from this source and is never
+   estimated from packet counts)
+
+Field mapping uses the constructor definition's `this.X`
+assignments first (parameter names may be abbreviated), then the
+confirmed positional orders above. Every discovery attempt is
+logged to the action log: page, HTTP status, body bytes,
+constructor names only, counters parsed, chosen source. Polling
+re-reads byte-counter pages when any exist, else the
+packets-only page. An empty discovery no longer disables live
+counters for the session: re-entry re-probes (30 s guard).
+
+Health semantics: a feature is WORKING only when its key values
+are present — dashboard: internetUp known + (WAN IP or optical
+Rx) + online-device count; Wi-Fi: SSID + channel; traffic: a
+counter source chosen — otherwise FAILING with the missing field
+names in the log reason. Presence details are booleans/counts
+only (wanIp/gateway/dns/opticalRx/model/devicesOnline/
+internetUp; ssidPresent/channelPresent/securityPresent/
+enabledKnown/ssidCount). Dashboard-live summaries (first after
+the counter probe completes, then ~30 s, and on stop) carry ping
+avg ms, measured loss %, and gateway avg ms. The wlaninfo
+status page is never a WLAN config page; a cached page that no
+longer identifies itself is evicted and candidates are retried.

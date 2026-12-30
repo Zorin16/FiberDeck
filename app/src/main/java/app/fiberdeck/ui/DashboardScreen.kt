@@ -319,8 +319,9 @@ private fun LiveStatsCard(traffic: TrafficUiState, live: DashboardLiveUiState) {
                 Text(
                     when (traffic.status) {
                         TrafficStatus.UNAVAILABLE ->
-                            "This firmware exposes no byte counters, so live " +
-                                "speed cannot be measured from the router."
+                            "No traffic counters could be read from the " +
+                                "router (Wi-Fi, LAN and PON sources were " +
+                                "checked), so live speed cannot be measured."
                         TrafficStatus.SESSION_EXPIRED ->
                             "Router session expired — tap refresh to reconnect; " +
                                 "live stats resume after that."
@@ -383,6 +384,16 @@ private fun LiveStatsCard(traffic: TrafficUiState, live: DashboardLiveUiState) {
                 "${app.fiberdeck.data.LiveStatsLogic.formatLoss(internet)} " +
                     "(${internet.sent - internet.received}/${internet.sent} probes)",
         )
+        if (counter != null && counter.rxBytes == null) {
+            Text(
+                "This source reports packets only, so packet rate is " +
+                    "shown and byte speed is unavailable — it is not " +
+                    "estimated from packet counts.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(6.dp))
+        }
         Text(
             "Speed and packets come from the router's " +
                 "${counter?.label ?: "traffic"} counter" +

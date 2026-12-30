@@ -91,4 +91,53 @@ class ActionLogTest {
         assertFalse(report.contains("AA:BB"))
         assertFalse(report.contains("sekrit"))
     }
+
+    @Test
+    fun `dashboard presence working only with key values`() {
+        val full = DashboardPresence(
+            wanIp = true, gateway = true, dns = true, opticalRx = true,
+            model = true, devicesOnline = 2, internetUp = true,
+        )
+        assertTrue(full.working)
+        assertTrue(full.detail().contains("devicesOnline=2"))
+        assertTrue(full.detail().contains("internetUp=true"))
+
+        // Page loaded but nothing parsed: FAILING, fields named.
+        val empty = DashboardPresence(
+            wanIp = false, gateway = false, dns = false,
+            opticalRx = false, model = false, devicesOnline = null,
+            internetUp = null,
+        )
+        assertFalse(empty.working)
+        assertTrue(empty.detail().contains("missing=internetUp,wanIp|opticalRx,devicesOnline"))
+        assertTrue(empty.detail().contains("internetUp=unknown"))
+
+        // Optical alone satisfies the wanIp|opticalRx requirement;
+        // internet known-down is still a known value.
+        val opticalOnly = DashboardPresence(
+            wanIp = false, gateway = false, dns = false,
+            opticalRx = true, model = false, devicesOnline = 1,
+            internetUp = false,
+        )
+        assertTrue(opticalOnly.working)
+    }
+
+    @Test
+    fun `wifi and traffic presence semantics`() {
+        assertTrue(
+            WifiPresence(true, true, true, true, 2).working,
+        )
+        val noChannel = WifiPresence(true, false, true, true, 1)
+        assertFalse(noChannel.working)
+        assertTrue(noChannel.detail().contains("missing=channelPresent"))
+        assertTrue(noChannel.detail().contains("ssidCount=1"))
+        assertFalse(WifiPresence(false, false, false, false, 0).working)
+
+        assertTrue(TrafficPresence(true, true, true).working)
+        // Packets-only source still counts as working traffic.
+        assertTrue(TrafficPresence(true, false, true).working)
+        val none = TrafficPresence(false, false, false)
+        assertFalse(none.working)
+        assertTrue(none.detail().contains("missing=counterSource"))
+    }
 }
