@@ -151,7 +151,22 @@ class RouterClient(
             "cookie names set by JS: " +
                 scheme.cookieNames.joinToString(", ").ifEmpty { "none" },
         )
+        diag.note("form: ${scheme.formShape}")
+        diag.note(
+            "submit method: ${scheme.submitMethod}" +
+                if (scheme.urlQueryRecipe) " (location URL recipe)" else "",
+        )
+        diag.note(
+            "interesting literals: " +
+                scheme.interestingLiterals.joinToString(" | ")
+                    .ifEmpty { "none" },
+        )
         scheme.ambiguityReason?.let { diag.note(it) }
+        if (scheme.skeleton.isNotEmpty()) {
+            diag.note("--- redacted login JS skeleton ---")
+            diag.note(scheme.skeleton)
+            diag.note("--- end skeleton ---")
+        }
         if (scheme.mode == LoginMode.EMBEDDED_TOKEN_FORM &&
             !scheme.recipeConfident
         ) {
@@ -210,19 +225,42 @@ class RouterClient(
         // scripts that rush this get silently rejected.
         if (loginPacingMs > 0) Thread.sleep(loginPacingMs)
         // Stage 3: exactly ONE credential attempt, never retried.
+        // Location URL-build recipes ride the query string via GET;
+        // form recipes POST (or GET when the form says so).
+        val submitMethod = scheme.submitMethod
+        val submitTarget = if (submitMethod == "GET") {
+            val query = listOfNotNull(
+                scheme.loginQuery?.takeIf { it.isNotBlank() },
+                scheme.formBody(username, password, token),
+            ).joinToString("&")
+            "${scheme.loginPath}?$query"
+        } else {
+            scheme.submitPath()
+        }
         val response = try {
             http.request(
-                method = "POST",
-                path = scheme.submitPath(),
+                method = submitMethod,
+                path = submitTarget,
                 headers = panelHeaders(refererPath = loginPagePath) +
-                    ("Content-Type" to "application/x-www-form-urlencoded"),
-                body = scheme.formBody(username, password, token)
-                    .toByteArray(Charsets.UTF_8),
+                    if (submitMethod == "POST") {
+                        mapOf(
+                            "Content-Type" to
+                                "application/x-www-form-urlencoded",
+                        )
+                    } else {
+                        emptyMap()
+                    },
+                body = if (submitMethod == "POST") {
+                    scheme.formBody(username, password, token)
+                        .toByteArray(Charsets.UTF_8)
+                } else {
+                    null
+                },
                 retryOnStaleConnection = false,
                 readTimeoutMs = 10_000,
             )
         } catch (e: IOException) {
-            diag.submit("POST", scheme.submitPath(), null, null, failureKind(e))
+            diag.submit(submitMethod, submitTarget, null, null, failureKind(e))
             fail(
                 RouterException.Unreachable(
                     host, e, stage = "login submit", kind = failureKind(e),
@@ -230,7 +268,7 @@ class RouterClient(
                 diag,
             )
         }
-        finishLogin(response, tokenDetail, diag, "POST", scheme.submitPath())
+        finishLogin(response, tokenDetail, diag, submitMethod, submitTarget)
     }
 
     /**

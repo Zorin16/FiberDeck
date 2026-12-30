@@ -116,6 +116,21 @@ data class LoginScheme(
     val passwordExprShape: String = "unknown",
     /** stModifyUserInfo constructor params + call-site arg kinds. */
     val stModifyShape: String = "absent",
+    /** Submit HTTP method the page uses (form method / location GET). */
+    val submitMethod: String = "POST",
+    /** Recipe rides the URL query (location.href string build). */
+    val urlQueryRecipe: Boolean = false,
+    /** Form element attrs + input name/id/type, for diagnostics. */
+    val formShape: String = "none",
+    /** Redacted string literals naming cgi/asp/fields (no values). */
+    val interestingLiterals: List<String> = emptyList(),
+    /**
+     * Redacted SubmitForm/LoadFrame/init source skeleton: structure,
+     * identifiers, field names, paths and short literals preserved;
+     * digit sequences (nonce) and long quoted strings masked. Router
+     * page JS — contains no user credentials.
+     */
+    val skeleton: String = "",
 ) {
     fun encodePassword(password: String): String =
         encodePassword(password, embeddedNonce.orEmpty())
@@ -364,7 +379,7 @@ object LoginSchemeDetector {
                 (expr.contains("GetRandCnt", ignoreCase = true) ||
                     Regex("""\bcnt\b""").containsMatchIn(expr))
         }?.first
-        val transform = detectTransform(text, params)
+        var transform = detectTransform(text, params)
         val nonceSalted = transform in setOf(
             PasswordTransform.BASE64_MD5_NONCE,
             PasswordTransform.BASE64_NONCE_MD5,
@@ -385,19 +400,103 @@ object LoginSchemeDetector {
             text.contains("GetRandCount") -> LoginMode.TOKEN_FORM
             else -> LoginMode.NO_TOKEN_FORM
         }
-        val action = loginAction(text)
-        // ---- recipe reconstruction (v1.0.8) ----
-        // v1.0.7 evidence: token sent, still rejected, and parsed
-        // fields were only "DivErrPage" — the submit recipe had been
-        // guessed from defaults, not reconstructed. Now the recipe
-        // must be proven from the page JS: username field, password
-        // field with a determined transform expression, token
-        // placement, and a login.cgi action. Anything less in
-        // embedded-token mode = ambiguous = no credential attempt.
-        val recipe = buildRecipe(text, params, nonce)
+        // ---- recipe reconstruction (v1.0.8, widened v1.0.9) ----
+        // v1.0.8 diagnostics: form inputs are ONLY txt_Username +
+        // txt_Password, stModifyUserInfo is display data (domain,
+        // UserName, UserLevel — no call site), no addParameter, no
+        // cookie assignment, recipe fields none. So the submit is
+        // built some other way: plain form submit (input name attrs
+        // + form action/method, JS only validates/transforms), a
+        // form.action assignment, a location.href URL build, or
+        // runtime-created hidden inputs. All are parsed now; the
+        // confidence gate still requires the recipe be PROVEN.
+        val pageForms = forms(pageHtml)
+        val loginForm = pageForms.firstOrNull { form ->
+            form.inputs.any {
+                (it.first ?: it.second ?: "").contains("password", true)
+            }
+        } ?: pageForms.firstOrNull()
+        val location = locationRecipe(text)
+        val formActionRaw = loginForm?.action
+            ?.takeIf { it.contains("login.cgi", true) }
+        val action = when {
+            location != null -> location.first to null
+            formActionRaw != null -> {
+                val path = formActionRaw.substringBefore('?').trim()
+                (if (path.startsWith("/")) path else "/$path") to
+                    formActionRaw.substringAfter('?', "")
+                        .takeIf { it.isNotEmpty() }
+            }
+            else -> loginAction(text)
+        }
+        // Element id -> submitted name attribute, so an assignment
+        // to txt_Password submits under its name= if it has one.
+        val idToName = pageForms.flatMap { it.inputs }
+            .mapNotNull { (name, id, _) ->
+                if (name != null && id != null) id to name else null
+            }.toMap()
+        val renamedParams = params.map { (field, expr) ->
+            (idToName[field] ?: field) to expr
+        }
+        var recipe = buildRecipe(text, renamedParams, nonce)
+        // Plain-form recipe: named inputs + login.cgi form action.
+        // Password transform must still be proven by an assignment
+        // expression to the password element (or a salted transform
+        // parsed from one); validation-only JS proves nothing.
+        val passwordAssigned = renamedParams.any { (field, expr) ->
+            field.contains("password", true) &&
+                classifyKind(expr, text) == "password-expr"
+        }
+        if (loginForm != null && formActionRaw != null &&
+            recipe.none { it.kind == RecipeFieldKind.USERNAME }
+        ) {
+            val formRecipe = loginForm.inputs.mapNotNull { (name, id, type) ->
+                val field = name ?: return@mapNotNull null
+                val kind = when {
+                    type.equals("password", true) ||
+                        field.contains("password", true) ->
+                        if (passwordAssigned) {
+                            RecipeFieldKind.PASSWORD
+                        } else {
+                            RecipeFieldKind.UNKNOWN
+                        }
+                    field.contains("username", true) ||
+                        (id ?: "").contains("username", true) ->
+                        RecipeFieldKind.USERNAME
+                    field.contains("language", true) ->
+                        RecipeFieldKind.LANGUAGE
+                    field.contains("token", true) ->
+                        RecipeFieldKind.NONCE
+                    else -> RecipeFieldKind.UNKNOWN
+                }
+                RecipeField(field, kind)
+            }
+            // Merge: JS-parsed fields win, form inputs fill gaps,
+            // JS-only fields (created hidden inputs) are kept.
+            val merged = (recipe + formRecipe)
+                .distinctBy { it.name.lowercase() }
+            recipe = merged
+        }
+        // Location URL-build recipe replaces the field recipe.
+        val urlQueryRecipe = location != null &&
+            buildRecipe(text, location.second, nonce)
+                .any { it.kind == RecipeFieldKind.PASSWORD }
+        if (urlQueryRecipe) {
+            recipe = buildRecipe(text, location!!.second, nonce)
+            // Transform from the URL recipe's password expression,
+            // not page-wide defaults.
+            transform = detectTransform(text, location.second + params)
+        }
         val actionParsed = action.first.contains("login.cgi", true) &&
-            (Regex("""setAction|action\s*=|\$\.ajax|\$\.post|url\s*:""")
-                .containsMatchIn(text))
+            (formActionRaw != null || location != null ||
+                Regex("""setAction|action\s*=|\$\.ajax|\$\.post|url\s*:""")
+                    .containsMatchIn(text))
+        val submitMethod = when {
+            urlQueryRecipe -> "GET"
+            loginForm?.method?.uppercase() in setOf("GET", "POST") ->
+                loginForm!!.method!!.uppercase()
+            else -> "POST"
+        }
         val missing = mutableListOf<String>()
         if (recipe.none { it.kind == RecipeFieldKind.USERNAME }) {
             missing += "username field"
@@ -449,8 +548,13 @@ object LoginSchemeDetector {
             formInputNames = formInputNames(pageHtml),
             cookieNames = cookieNames(text),
             submitCalls = submitCalls(text),
-            passwordExprShape = passwordExprShape(text, params),
+            passwordExprShape = passwordExprShape(text, renamedParams),
             stModifyShape = stModifyShape(text),
+            submitMethod = submitMethod,
+            urlQueryRecipe = urlQueryRecipe,
+            formShape = formShape(pageHtml, text),
+            interestingLiterals = interestingLiterals(text),
+            skeleton = skeleton(text),
         )
     }
 
@@ -778,6 +882,65 @@ object LoginSchemeDetector {
         ).findAll(text).forEach {
             out += it.groupValues[1].trim() to it.groupValues[2].trim()
         }
+        // Element-variable assignments (v1.0.8 diagnostics: no direct
+        // getElementById(...).value= on this panel):
+        //   var p = document.getElementById('txt_Password');
+        //   p.value = base64encode(hex_md5(p.value) + GetRandCnt());
+        val elementVars = mutableMapOf<String, String>()
+        Regex(
+            """\b([A-Za-z_$][\w$]*)\s*=\s*(?:document\.)?getElementById\s*\(\s*['"]([^'"]+)['"]\s*\)""",
+        ).findAll(text).forEach {
+            elementVars[it.groupValues[1]] = it.groupValues[2]
+        }
+        Regex(
+            """\b([A-Za-z_$][\w$]*)\s*=\s*(?:document\.)?querySelector\s*\(\s*['"]#([\w$.]+)['"]\s*\)""",
+        ).findAll(text).forEach {
+            elementVars[it.groupValues[1]] = it.groupValues[2]
+        }
+        for ((variable, elementId) in elementVars) {
+            Regex(
+                """\b${Regex.escape(variable)}\.value\s*=\s*([^;\n]{1,240})""",
+            ).findAll(text).forEach {
+                out += elementId to it.groupValues[1].trim()
+            }
+        }
+        // Hidden inputs created at runtime:
+        //   var i = document.createElement('input');
+        //   i.type = 'hidden'; i.name = 'x.X_HW_Token';
+        //   i.value = GetRandCnt(); form.appendChild(i);
+        val createdVars = Regex(
+            """\b([A-Za-z_$][\w$]*)\s*=\s*(?:document\.)?createElement\s*\(\s*['"]input['"]\s*\)""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(text).map { it.groupValues[1] }.toSet()
+        for (variable in createdVars) {
+            val name = Regex(
+                """\b${Regex.escape(variable)}\.(?:name|id)\s*=\s*['"]([^'"]+)['"]""",
+            ).find(text)?.groupValues?.get(1) ?: continue
+            val value = Regex(
+                """\b${Regex.escape(variable)}\.value\s*=\s*([^;\n]{1,240})""",
+            ).find(text)?.groupValues?.get(1)?.trim() ?: "''"
+            out += name to value
+            Regex(
+                """\b${Regex.escape(variable)}\.setAttribute\s*\(\s*['"]value['"]\s*,\s*([^;\n]{1,240}?)\)\s*;""",
+            ).find(text)?.let {
+                out += name to it.groupValues[1].trim()
+            }
+        }
+        // Hidden inputs via innerHTML / document.write string markup:
+        //   form.innerHTML += '<input type=hidden name=Language value=english>';
+        Regex(
+            """<input[^>]*>""", RegexOption.IGNORE_CASE,
+        ).findAll(text).forEach { tag ->
+            val name = Regex(
+                """name\s*=\s*["']?([\w$.]+)""", RegexOption.IGNORE_CASE,
+            ).find(tag.value)?.groupValues?.get(1) ?: return@forEach
+            val value = Regex(
+                """value\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE,
+            ).find(tag.value)?.groupValues?.get(1) ?: return@forEach
+            if (tag.value.contains("hidden", ignoreCase = true)) {
+                out += name to "'$value'"
+            }
+        }
         return out
     }
 
@@ -810,7 +973,190 @@ object LoginSchemeDetector {
         return Regex("""([A-Za-z_$][\w$]*)\s*\(""")
             .findAll(body).map { it.groupValues[1] }
             .filter { it !in setOf("if", "for", "while", "return", "function") }
-            .take(24).toList()
+            .take(200).toList()
+    }
+
+    /** One HTML form: attrs + inputs (name AND id separately). */
+    data class FormInfo(
+        val name: String?,
+        val id: String?,
+        val action: String?,
+        val method: String?,
+        val onsubmit: String?,
+        /** (name, id, type) per input, nulls where absent. */
+        val inputs: List<Triple<String?, String?, String?>>,
+    )
+
+    fun forms(html: String): List<FormInfo> {
+        val out = mutableListOf<FormInfo>()
+        Regex(
+            """<form\b([^>]*)>(.*?)</form>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        ).findAll(html).forEach { form ->
+            val attrs = form.groupValues[1]
+            fun attr(name: String): String? = Regex(
+                """\b$name\s*=\s*(?:["']([^"']*)["']|([^\s>]+))""",
+                RegexOption.IGNORE_CASE,
+            ).find(attrs)?.let {
+                it.groupValues[1].ifEmpty { it.groupValues[2] }
+            }?.trim()?.takeIf { it.isNotEmpty() }
+            val inputs = Regex("""<input\b[^>]*>""", RegexOption.IGNORE_CASE)
+                .findAll(form.groupValues[2]).map { tag ->
+                    fun inputAttr(name: String): String? = Regex(
+                        """\b$name\s*=\s*(?:["']([^"']*)["']|([^\s>]+))""",
+                        RegexOption.IGNORE_CASE,
+                    ).find(tag.value)?.let {
+                        it.groupValues[1].ifEmpty { it.groupValues[2] }
+                    }?.trim()?.takeIf { it.isNotEmpty() }
+                    Triple(
+                        inputAttr("name"), inputAttr("id"),
+                        inputAttr("type"),
+                    )
+                }.toList()
+            out += FormInfo(
+                attr("name"), attr("id"), attr("action"),
+                attr("method"), attr("onsubmit"), inputs,
+            )
+        }
+        return out
+    }
+
+    /** Form attrs + input name/id/type + onclick handlers, redacted. */
+    fun formShape(html: String, text: String): String {
+        val formText = forms(html).joinToString(" | ") { form ->
+            "form(name=${form.name ?: "-"},id=${form.id ?: "-"}," +
+                "action=${form.action?.let { redactLiteral(it) } ?: "-"}," +
+                "method=${form.method ?: "-"}," +
+                "onsubmit=${form.onsubmit?.let { redactLiteral(it) } ?: "-"})" +
+                " inputs[" + form.inputs.joinToString(",") { (n, i, t) ->
+                    "name=${n ?: "-"} id=${i ?: "-"} type=${t ?: "-"}"
+                } + "]"
+        }.ifEmpty { "no form element" }
+        val onclick = Regex(
+            """onclick\s*=\s*["']\s*(?:return\s+)?([A-Za-z_$][\w$]*)\s*\(""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(html).map { it.groupValues[1] }.distinct().toList()
+        val formSubmitTargets = Regex(
+            """([A-Za-z_$][\w$.]*)\.submit\s*\(\s*\)""",
+        ).findAll(text).map { it.groupValues[1] }.distinct().toList()
+        val actionAssigns = Regex(
+            """([A-Za-z_$][\w$.]*)\.action\s*=\s*([^;\n]{1,200})""",
+        ).findAll(text).map {
+            "${it.groupValues[1]}.action=${shapeOf(it.groupValues[2])}"
+        }.distinct().take(8).toList()
+        return formText +
+            "; onclick: ${onclick.joinToString(",").ifEmpty { "none" }}" +
+            "; form.submit targets: " +
+            formSubmitTargets.joinToString(",").ifEmpty { "none" } +
+            "; action assignments: " +
+            actionAssigns.joinToString(" | ").ifEmpty { "none" }
+    }
+
+    /**
+     * String literals that name the submit machinery (cgi/asp paths,
+     * field names), redacted: digit sequences masked, long literals
+     * truncated. Short structural literals are the recipe itself.
+     */
+    fun interestingLiterals(text: String): List<String> {
+        val keys = listOf(
+            "cgi", ".asp", "UserName", "PassWord", "Token", "Language",
+            "txt_Username", "txt_Password",
+        )
+        return Regex("""['"]([^'"]{1,200})['"]""").findAll(text)
+            .map { it.groupValues[1] }
+            .filter { lit -> keys.any { lit.contains(it, true) } }
+            .map { redactLiteral(it) }
+            .distinct().take(40).toList()
+    }
+
+    /** Mask digit runs (nonce) and cap length; keep structure. */
+    fun redactLiteral(value: String): String =
+        value.replace(Regex("""\d{3,}"""), "###")
+            .let { if (it.length > 80) it.take(80) + "…len${it.length}" else it }
+
+    /**
+     * Redacted skeleton of the login-touching functions. This is the
+     * router's own page JS (no user credentials in it); digit
+     * sequences len>=3 (the nonce) and long quoted strings are
+     * masked, structure/identifiers/field names/paths/short literals
+     * preserved — one paste then contains enough to implement the
+     * exact recipe instead of another guessing round.
+     */
+    fun skeleton(text: String): String {
+        val parts = mutableListOf<String>()
+        for (name in listOf("SubmitForm", "LoadFrame", "init", "Submit")) {
+            val body = functionBody(text, name) ?: continue
+            parts += "function $name() {" + redactCode(body) + "}"
+            if (parts.size >= 3) break
+        }
+        return parts.joinToString("\n").take(9_000)
+    }
+
+    private fun redactCode(code: String): String {
+        var out = code.replace(Regex("""['"][^'"]{25,}['"]""")) { match ->
+            "'…len${match.value.length - 2}'"
+        }
+        out = out.replace(Regex("""\d{3,}"""), "###")
+        return out.lines().map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n")
+    }
+
+    /**
+     * location.href / window.location / location.replace URL-build
+     * recipe: `'login.cgi?UserName=' + user + '&PassWord=' + pwd…`.
+     * Returns (path, ordered fields) or null.
+     */
+    fun locationRecipe(
+        text: String,
+    ): Pair<String, List<Pair<String, String>>>? {
+        val assignments = Regex(
+            """(?:window\.)?location(?:\.href)?\s*=\s*([^;\n]{1,500})""" +
+                """|(?:window\.)?location\.replace\s*\(\s*([^;\n]{1,500}?)\)\s*;""",
+        ).findAll(text)
+        for (assign in assignments) {
+            val expr = assign.groupValues[1].ifEmpty { assign.groupValues[2] }
+            if (!expr.contains("login.cgi", ignoreCase = true)) continue
+            val parts = splitTopLevelPlus(expr)
+            // Rebuild a template: literals verbatim, expressions as
+            // numbered placeholders we can map back to exprs.
+            val exprs = mutableListOf<String>()
+            val template = StringBuilder()
+            for (part in parts) {
+                val literal = Regex("""^['"]([^'"]*)['"]$""")
+                    .matchEntire(part.trim())?.groupValues?.get(1)
+                if (literal != null) {
+                    template.append(literal)
+                } else {
+                    template.append("\u0001${exprs.size}\u0002")
+                    exprs += part.trim()
+                }
+            }
+            val url = template.toString()
+            val path = url.substringBefore('?').trim()
+            if (!path.contains("login.cgi", ignoreCase = true)) continue
+            val query = url.substringAfter('?', "")
+            val fields = mutableListOf<Pair<String, String>>()
+            for (pair in query.split('&')) {
+                val key = pair.substringBefore('=').trim()
+                val rawValue = pair.substringAfter('=', "")
+                if (key.isEmpty()) continue
+                val placeholder = Regex("""\u0001(\d+)\u0002""")
+                    .find(rawValue)
+                val value = when {
+                    placeholder != null ->
+                        exprs.getOrNull(placeholder.groupValues[1].toInt())
+                            ?: "''"
+                    rawValue.isEmpty() -> "''"
+                    else -> "'$rawValue'"
+                }
+                fields += key to value
+            }
+            if (fields.isNotEmpty()) {
+                return (if (path.startsWith("/")) path else "/$path") to fields
+            }
+        }
+        return null
     }
 
     /** stModifyUserInfo params + call-site arg kinds (no values). */
@@ -875,8 +1221,13 @@ object LoginSchemeDetector {
                 """\b${Regex.escape(current)}\s*=\s*([^;\n]{1,240})""",
             ).findAll(text).map { it.groupValues[1].trim() }
                 .firstOrNull {
-                    !it.contains("getElementById", true) &&
-                        !it.contains("querySelector", true)
+                    // Element reads ARE the value source for
+                    // username/password variables; other element
+                    // lookups (form objects) are not values.
+                    it.contains("txt_Password", true) ||
+                        it.contains("txt_Username", true) ||
+                        (!it.contains("getElementById", true) &&
+                            !it.contains("querySelector", true))
                 } ?: return current
             current = rhs
         }
@@ -891,7 +1242,11 @@ object LoginSchemeDetector {
             lower.contains("txt_password") ||
                 Regex("""\bpassword\b""").containsMatchIn(lower) &&
                 (lower.contains("value") || lower.contains("md5") ||
-                    lower.contains("base64")) -> "password-expr"
+                    lower.contains("base64")) ||
+                (lower.contains(".value") &&
+                    (lower.contains("md5") ||
+                        lower.contains("base64encode"))) ->
+                "password-expr"
             lower.contains("txt_username") ||
                 Regex("""\busername\b""").containsMatchIn(lower) &&
                 lower.contains("value") -> "username"
@@ -1093,8 +1448,7 @@ object LoginSchemeDetector {
         // Look at how PassWord is assigned/submitted, not just which
         // helper functions exist somewhere on the page.
         val assignment = params.firstOrNull { (field, _) ->
-            field.equals("PassWord", ignoreCase = true) ||
-                field.equals("Password", ignoreCase = true)
+            field.contains("password", ignoreCase = true)
         }?.second
             ?: Regex("""['"]PassWord['"]\s*[:=]\s*([^,;]{0,120})""")
                 .find(text)?.groupValues?.get(1)

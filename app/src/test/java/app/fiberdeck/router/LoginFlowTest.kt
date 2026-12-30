@@ -1128,4 +1128,175 @@ class LoginFlowTest {
         assertTrue(!full.contains("secret"))
         assertTrue(!full.contains("a1b2c3d4e5f60708"))
     }
+
+    // v1.0.9: location.href URL-build recipe submits via GET query.
+    @Test
+    fun `location href url build recipe submits get once`() {
+        val page = """
+            <html><script src="/js/md5.js"></script>
+            <script>
+            function GetRandCnt() {return 4321}
+            function SubmitForm() {
+                var user = document.getElementById('txt_Username').value;
+                var pwd = document.getElementById('txt_Password').value;
+                var cnt = GetRandCnt();
+                window.location.href = 'login.cgi?UserName=' + user +
+                    '&PassWord=' + base64encode(hex_md5(pwd) + cnt) +
+                    '&Language=english&x.X_HW_Token=' + cnt;
+            }
+            </script>
+            <body><form id="loginForm">
+            <input id="txt_Username"><input id="txt_Password" type="password">
+            </form></body></html>
+        """.trimIndent()
+        val scheme = LoginSchemeDetector.detect(page)
+        assertTrue(scheme.urlQueryRecipe)
+        assertTrue(scheme.recipeConfident)
+        assertEquals("GET", scheme.submitMethod)
+        val transport = FakeTransport { req, fake ->
+            when {
+                req.path == "/" -> response(page)
+                req.path == "/js/md5.js" ->
+                    response("function hex_md5(s){return s;}")
+                req.path.startsWith("/login.cgi") -> {
+                    fake.setCookie("Cookie", "sid=abc")
+                    response("index.asp")
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        val submits = transport.requests.filter {
+            it.path.startsWith("/login.cgi")
+        }
+        assertEquals(1, submits.size)
+        assertEquals("GET", submits.single().method)
+        val md5 = java.security.MessageDigest.getInstance("MD5")
+            .digest("secret".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val expectedPwd = java.util.Base64.getEncoder()
+            .encodeToString((md5 + "4321").toByteArray())
+            .replace("=", "=")
+        assertTrue(
+            submits.single().path.contains(
+                "UserName=telecomadmin&PassWord=$expectedPwd" +
+                    "&Language=english&x.X_HW_Token=4321",
+            ),
+        )
+    }
+
+    // v1.0.9: plain form + form.action assignment + element-variable
+    // password transform + runtime-created hidden token input.
+    @Test
+    fun `form action assignment with created hidden token submits once`() {
+        val page = """
+            <html><script src="/js/md5.js"></script>
+            <script>
+            function GetRandCnt() {return 5678}
+            function SubmitForm() {
+                var p = document.getElementById('txt_Password');
+                p.value = base64encode(hex_md5(p.value));
+                var i = document.createElement('input');
+                i.type = 'hidden';
+                i.name = 'x.X_HW_Token';
+                i.value = GetRandCnt();
+                document.getElementById('loginForm').appendChild(i);
+                document.getElementById('loginForm').action = 'login.cgi';
+                document.getElementById('loginForm').submit();
+            }
+            </script>
+            <body><form id="loginForm" method="post">
+            <input name="UserName" id="txt_Username">
+            <input name="PassWord" id="txt_Password" type="password">
+            </form></body></html>
+        """.trimIndent()
+        val scheme = LoginSchemeDetector.detect(page)
+        assertTrue(scheme.recipeConfident)
+        val transport = FakeTransport { req, fake ->
+            when {
+                req.path == "/" -> response(page)
+                req.path == "/js/md5.js" ->
+                    response("function hex_md5(s){return s;}")
+                req.path.startsWith("/login.cgi") -> {
+                    fake.setCookie("Cookie", "sid=abc")
+                    response("index.asp")
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        val submits = transport.requests.filter {
+            it.path.startsWith("/login.cgi")
+        }
+        assertEquals(1, submits.size)
+        assertEquals("POST", submits.single().method)
+        assertTrue(submits.single().body!!.contains("x.X_HW_Token=5678"))
+        assertTrue(submits.single().body!!.contains("UserName=telecomadmin"))
+    }
+
+    // v1.0.9: ambiguous recipe => zero submits, and diagnostics carry
+    // a redacted SubmitForm skeleton (nonce digits masked, structure
+    // preserved, no credentials).
+    @Test
+    fun `ambiguous recipe diagnostics include redacted skeleton`() {
+        val page = """
+            <html><head><script src="/js/md5.js"></script>
+            <script src="/js/lib/jquery.min.js"></script>
+            <script>
+            function GetRandCnt() {return 1234}
+            function stModifyUserInfo(domain,UserName,UserLevel) {
+                this.domain = domain;
+                this.UserName = UserName;
+                this.UserLevel = UserLevel;
+            }
+            function SetDivValue(id,v) {}
+            function SubmitForm() {
+                var u = document.getElementById('txt_Username').value;
+                var p = document.getElementById('txt_Password').value;
+                if (!isValidAscii(u)) { alert('bad user name here ok'); return; }
+                SetDivValue('DivErrPage', '');
+                doSomethingMystery(u, p, 'a very long literal string value here');
+            }
+            function LoadFrame() { init(); }
+            function init() {}
+            var x = 'txt_Username txt_Password hex_md5 base64encode login.cgi';
+            </script></head>
+            <body><form id="f1" method="post">
+            <input id="txt_Username">
+            <input id="txt_Password" type="password">
+            </form></body></html>
+        """.trimIndent()
+        val transport = FakeTransport { req, _ ->
+            when (req.path) {
+                "/" -> response(page)
+                "/js/md5.js" -> response("function hex_md5(s){return s;}")
+                else -> response("", 404)
+            }
+        }
+        try {
+            client(transport).loginLocked()
+            fail("expected SchemeNotUnderstood")
+        } catch (e: RouterException.SchemeNotUnderstood) {
+            val diag = e.diagnostics!!
+            assertTrue(diag.contains("no credential attempt sent"))
+            assertTrue(diag.contains("redacted login JS skeleton"))
+            assertTrue(diag.contains("function SubmitForm()"))
+            assertTrue(diag.contains("doSomethingMystery"))
+            assertTrue(diag.contains("form: form(name=-,id=f1"))
+            assertTrue(diag.contains("interesting literals:"))
+            // Nonce digits and long literals masked; no credentials.
+            assertTrue(!diag.contains("1234"))
+            assertTrue(!diag.contains("secret"))
+            assertTrue(!diag.contains("a very long literal"))
+            assertTrue(diag.contains("…len"))
+        }
+        assertEquals(
+            0,
+            transport.requests.count { it.path.contains("login.cgi") },
+        )
+    }
 }

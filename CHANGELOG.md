@@ -4,6 +4,23 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.0.9] — 2026-12-30
+
+Login, ending the guessing in one release. v1.0.8's confidence
+gate worked (no credential attempt sent); its diagnostics proved
+the form has only txt_Username + txt_Password inputs and
+stModifyUserInfo is display data, not the submit builder. v1.0.9
+parses every remaining submit construction: form attributes and
+input name/id/type separately, plain-form recipes, form.action
+assignments, form.submit() targets, location.href URL-build
+recipes (GET query submit), runtime-created and innerHTML hidden
+inputs, element-variable password assignments, and onclick
+handlers. Diagnostics now include a redacted SubmitForm skeleton
+(nonce digits and long strings masked, structure preserved), the
+full call list, form shape, and interesting literals — one paste
+contains enough to implement the exact recipe. Confidence gate
+unchanged: proven recipe or zero attempts.
+
 ## [1.0.8] — 2026-12-30
 
 One comprehensive release instead of chunk-by-chunk guessing.

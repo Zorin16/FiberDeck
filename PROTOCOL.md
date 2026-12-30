@@ -623,3 +623,28 @@ logs in as telecomadmin but feature-detects anyway.
   the firmware lacks still degrade with honest reasons; no fake
   values. Login unconfirmed until v1.0.8 retest — browser login
   first, then exactly one Connect.
+
+- v1.0.9 (2026-12-30): v1.0.8 gate worked (zero attempts).
+  Diagnostics: form inputs ONLY txt_Username + txt_Password,
+  stModifyUserInfo(domain,UserName,UserLevel) with no call site =
+  display data, not the submit builder; no addParameter, no JS
+  cookie assignment, recipe fields none, password expression
+  unknown, SubmitForm validation-heavy (getElementById/split/
+  parseInt/isValidAscii/alert/focus). Parser widened to every
+  remaining submit construction: form element name/id/action/
+  method/onsubmit + input name-vs-id-vs-type separately, plain-form
+  recipe (named inputs + login.cgi action, password transform
+  proven by element assignment), form.action assignments,
+  form.submit() targets, location.href/window.location/
+  location.replace URL string-build recipes (GET query submit),
+  runtime-created hidden inputs (createElement + name/value),
+  innerHTML/document.write hidden inputs, element-variable value
+  assignments (var p = getElementById(...); p.value = expr), and
+  button onclick handler names. Diagnostics now carry a REDACTED
+  SubmitForm/LoadFrame/init skeleton (digit sequences len>=3 and
+  long quoted strings masked; structure, identifiers, field
+  names, paths, short literals preserved), the full SubmitForm
+  call list, form shape, and interesting literals (cgi/asp/field
+  names). One paste is enough to implement the exact recipe.
+  Confidence gate unchanged: proven recipe or zero attempts.
+  Login unconfirmed until v1.0.9 retest.
