@@ -57,7 +57,9 @@ data class SubmitParameter(
     val prefix: String get() = key.substringBefore('.', "")
     val field: String get() = key.substringAfter('.', key)
     val isToken: Boolean
-        get() = field.contains("token", ignoreCase = true)
+        // NB: bare `field` inside a getter is the backing-field keyword.
+        get() = key.substringAfter('.', key)
+            .contains("token", ignoreCase = true)
     /** Control id the rhs reads, e.g. getValue('MacAddr') -> MacAddr. */
     val controlId: String?
         get() = Regex(
