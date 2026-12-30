@@ -4,6 +4,33 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.0.6] — 2026-12-30
+
+v1.0.5 diagnostics from the user's plain HG8245: same 13,775-byte
+`/` with GetRandCnt/txt_Username/txt_Password/hex_md5/base64encode/
+login.cgi markers, but "GetRandCnt nonce not found" — the nonce
+definition is not a plain return-literal, so NO_TOKEN_FORM ran
+again and the submit answered 455 bytes titled "Waiting...".
+Research found no public capture of this exact page variant (the
+documented HG8010H GetRandCnt is a plain return-literal feeding
+the cookie-rid scheme, whose markers this page lacks), so v1.0.6
+broadens extraction instead of guessing: return-variable (body or
+page/script assignment), concatenated literals, numeric literal,
+hex_md5/base64encode of a literal, arrow/window definitions, any
+rand/cnt/nonce-named assignment, hidden inputs; all script srcs
+listed in diagnostics (fetched/skipped with reason, library
+bundles skipped, cap 12); diagnostics add GetRandCnt definition
+shape, inline function names, and addParameter field names.
+Nonce-salted password transforms (`base64encode(hex_md5(pwd)+cnt)`
+etc.) are detected from the PassWord expression. A "Waiting..."
+submit response is now followed (meta-refresh/JS/Location GETs,
+same session, then /index.asp verification) instead of declared
+rejected. If GetRandCnt is present but its nonce still cannot be
+read, NO credential attempt is sent — diagnostics name the shape
+instead of burning a lockout attempt. Still exactly one attempt
+per tap; login unconfirmed until retest (4 attempts consumed —
+browser login first, then one Connect).
+
 ## [1.0.5] — 2026-12-30
 
 v1.0.4 diagnostics from the user's actual plain HG8245 settled the

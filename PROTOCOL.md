@@ -547,3 +547,30 @@ logs in as telecomadmin but feature-detects anyway.
   one credential attempt. Login unconfirmed until v1.0.5 retest;
   3 credential attempts consumed across versions — user must not
   retry until v1.0.5, then only once.
+- v1.0.5 diagnostics (verbatim): same 13,775-byte `/` and markers,
+  chosen NO_TOKEN_FORM, `scheme: GetRandCnt nonce not found, token
+  field x.X_HW_Token, password transform BASE64, form action
+  /login.cgi`, `submit POST /login.cgi -> HTTP 200, 455 bytes,
+  shape: unrecognized, first line: html, title: Waiting...`.
+  So the GetRandCnt definition on this firmware is not a plain
+  return-literal (identical page size across fetches suggests a
+  fixed-length nonce in some other shape), and the submit answer
+  is a "Waiting..." interstitial, not a verdict page. No public
+  capture of this exact variant found; documented HG8010H
+  GetRandCnt is `return '<32hex>'` feeding cookie-rid, which this
+  page's markers rule out.
+- v1.0.6: nonce extraction broadened (return-variable, concat,
+  numeric, hex_md5/base64encode-of-literal, arrow/window defs,
+  rand/cnt/nonce assignments, hidden inputs); all script srcs
+  listed fetched/skipped with reason (library bundles skipped,
+  cap 12); diagnostics add GetRandCnt definition shape, inline
+  function names, addParameter field names; nonce-salted password
+  transforms detected from the PassWord expression; "Waiting..."
+  submit responses are followed (refresh/JS/Location GETs, same
+  session, /index.asp verification) before deciding success vs
+  rejection; GetRandCnt present but nonce unreadable → no
+  credential attempt sent at all (SchemeNotUnderstood +
+  diagnostics), preserving lockout attempts. Exactly one attempt
+  per tap otherwise. Login unconfirmed until v1.0.6 retest;
+  4 credential attempts consumed — browser login first to reset
+  the counter, then one Connect.

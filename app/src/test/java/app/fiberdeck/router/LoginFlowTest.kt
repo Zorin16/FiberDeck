@@ -522,6 +522,175 @@ class LoginFlowTest {
     }
 
     @Test
+    fun `nonce return variable concat and assignment variants`() {
+        val returnVar = embeddedTokenPage.replace(
+            "function GetRandCnt() {return 'a1b2c3d4e5f60708'}",
+            "function GetRandCnt() { var RandCnt = '0011223344556677';" +
+                " return RandCnt; }",
+        )
+        assertEquals(
+            "0011223344556677",
+            LoginSchemeDetector.detect(returnVar).embeddedNonce,
+        )
+        assertEquals(
+            LoginMode.EMBEDDED_TOKEN_FORM,
+            LoginSchemeDetector.detect(returnVar).mode,
+        )
+        val concat = embeddedTokenPage.replace(
+            "function GetRandCnt() {return 'a1b2c3d4e5f60708'}",
+            "function GetRandCnt() { return 'aabb' + \"ccdd\" + '11223344'; }",
+        )
+        assertEquals(
+            "aabbccdd11223344",
+            LoginSchemeDetector.detect(concat).embeddedNonce,
+        )
+        val outerAssign = embeddedTokenPage.replace(
+            "function GetRandCnt() {return 'a1b2c3d4e5f60708'}",
+            "var myNonceValue = 'deadbeef00112233';" +
+                " function GetRandCnt() { return myNonceValue; }",
+        )
+        assertEquals(
+            "deadbeef00112233",
+            LoginSchemeDetector.detect(outerAssign).embeddedNonce,
+        )
+        val windowAssign = embeddedTokenPage.replace(
+            "function GetRandCnt() {return 'a1b2c3d4e5f60708'}",
+            "window.GetRandCnt = function() { return 'cafe001122334455'; };",
+        )
+        assertEquals(
+            "cafe001122334455",
+            LoginSchemeDetector.detect(windowAssign).embeddedNonce,
+        )
+        // Shape diagnostics: kind + length, never the value.
+        val shape = LoginSchemeDetector.getRandCntShape(returnVar)
+        assertTrue(shape.contains("return variable RandCnt"))
+        assertTrue(shape.contains("len 16"))
+        assertTrue(!shape.contains("0011223344556677"))
+    }
+
+    @Test
+    fun `nonce salted password transform detected from expression`() {
+        val salted = embeddedTokenPage.replace(
+            "base64encode(Password.value)",
+            "base64encode(hex_md5(Password.value) + cnt)",
+        )
+        val scheme = LoginSchemeDetector.detect(salted)
+        assertEquals(PasswordTransform.BASE64_MD5_NONCE, scheme.transform)
+        assertEquals(LoginMode.EMBEDDED_TOKEN_FORM, scheme.mode)
+        // Token field must not be misread as the PassWord parameter.
+        assertEquals("x.X_HW_Token", scheme.tokenField)
+        val body = scheme.formBody("telecomadmin", "secret", scheme.embeddedToken)
+        val md5 = java.security.MessageDigest.getInstance("MD5")
+            .digest("secret".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val expected = java.util.Base64.getEncoder().encodeToString(
+            (md5 + "a1b2c3d4e5f60708").toByteArray(Charsets.UTF_8),
+        )
+        assertTrue(body.contains("PassWord=$expected"))
+    }
+
+    @Test
+    fun `waiting interstitial refresh to index is success`() {
+        val waiting = "<html><head><title>Waiting...</title>" +
+            "<meta http-equiv=\"refresh\" content=\"1; url=/index.asp\">" +
+            "</head><body>Please wait</body></html>"
+        val transport = FakeTransport { req, fake ->
+            when {
+                req.path == "/" -> response(embeddedTokenPage)
+                req.path.startsWith("/js/") -> response("// js")
+                req.path.startsWith("/login.cgi") -> response(waiting)
+                req.path == "/index.asp" -> {
+                    fake.setCookie("Cookie", "sid=abc:Language:english:id=1")
+                    response("<frameset></frameset>")
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        assertEquals(
+            1,
+            transport.requests.count { it.path.startsWith("/login.cgi") },
+        )
+        assertEquals(
+            1,
+            transport.requests.count { it.path == "/index.asp" },
+        )
+    }
+
+    @Test
+    fun `waiting interstitial back to login form is rejection`() {
+        val waiting = "<html><head><title>Waiting...</title>" +
+            "<script>window.location.replace('/');</script>" +
+            "</head><body>Please wait</body></html>"
+        var rootFetches = 0
+        val transport = FakeTransport { req, _ ->
+            when {
+                req.path == "/" -> {
+                    rootFetches++
+                    response(embeddedTokenPage)
+                }
+                req.path.startsWith("/js/") -> response("// js")
+                req.path.startsWith("/login.cgi") -> response(waiting)
+                else -> response("", 404)
+            }
+        }
+        try {
+            client(transport).loginLocked()
+            fail("expected BadCredentials")
+        } catch (e: RouterException.BadCredentials) {
+            val diag = e.diagnostics!!
+            assertTrue(diag.contains("title: Waiting..."))
+            assertTrue(diag.contains("waiting follow 1: GET /"))
+            assertTrue(diag.contains("scripts seen:"))
+            assertTrue(diag.contains("/js/lib/jquery.min.js"))
+            assertTrue(diag.contains("library bundle"))
+            assertTrue(diag.contains("inline functions:"))
+            assertTrue(diag.contains("SubmitForm"))
+            assertTrue(diag.contains("addParameter fields:"))
+            assertTrue(diag.contains("GetRandCnt definition: return literal"))
+            assertTrue(!diag.contains("a1b2c3d4e5f60708"))
+            assertTrue(!diag.contains("secret"))
+        }
+        // Exactly one credential attempt; waiting follow is a GET.
+        assertEquals(
+            1,
+            transport.requests.count { it.path.startsWith("/login.cgi") },
+        )
+        assertEquals(2, rootFetches)
+    }
+
+    @Test
+    fun `unreadable GetRandCnt sends no credential attempt`() {
+        val page = embeddedTokenPage.replace(
+            "function GetRandCnt() {return 'a1b2c3d4e5f60708'}",
+            "function GetRandCnt() { return computeNonceFromServer(); }",
+        )
+        val transport = FakeTransport { req, _ ->
+            when {
+                req.path == "/" -> response(page)
+                req.path.startsWith("/js/") -> response("// js")
+                else -> response("", 404)
+            }
+        }
+        try {
+            client(transport).loginLocked()
+            fail("expected SchemeNotUnderstood")
+        } catch (e: RouterException.SchemeNotUnderstood) {
+            val diag = e.diagnostics!!
+            assertTrue(diag.contains("GetRandCnt nonce not found"))
+            assertTrue(diag.contains("return expression unresolved"))
+            assertTrue(diag.contains("no credential attempt sent"))
+            assertTrue(!diag.contains("secret"))
+        }
+        assertEquals(
+            0,
+            transport.requests.count { it.path.startsWith("/login.cgi") },
+        )
+    }
+
+    @Test
     fun `failure kinds are plain and credential-free`() {
         assertEquals("timed out", failureKind(SocketTimeoutException()))
         assertEquals(

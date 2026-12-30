@@ -19,6 +19,18 @@ enum class PasswordTransform {
 
     /** `hex_md5(base64encode(password))`. */
     MD5_HEX_OF_BASE64,
+
+    /** `base64encode(hex_md5(password) + cnt)` — nonce-salted. */
+    BASE64_MD5_NONCE,
+
+    /** `base64encode(cnt + hex_md5(password))`. */
+    BASE64_NONCE_MD5,
+
+    /** `base64encode(password + cnt)`. */
+    BASE64_PASSWORD_NONCE,
+
+    /** `base64encode(cnt + password)`. */
+    BASE64_NONCE_PASSWORD,
 }
 
 /**
@@ -66,17 +78,33 @@ data class LoginScheme(
     val embeddedToken: String? = null,
     /** Endpoint the page JS fetches the rid nonce from, if not embedded. */
     val noncePath: String? = null,
+    /** Page mentions GetRandCnt (even if nonce extraction failed). */
+    val getRandCntPresent: Boolean = false,
+    /** Redacted shape of the GetRandCnt definition, for diagnostics. */
+    val getRandCntShape: String = "absent",
 ) {
-    fun encodePassword(password: String): String = when (transform) {
-        PasswordTransform.BASE64 -> base64(password)
-        PasswordTransform.MD5_HEX -> digestHex("MD5", password)
-        PasswordTransform.SHA256_HEX -> digestHex("SHA-256", password)
-        PasswordTransform.PLAIN -> password
-        PasswordTransform.BASE64_OF_MD5_HEX ->
-            base64(digestHex("MD5", password))
-        PasswordTransform.MD5_HEX_OF_BASE64 ->
-            digestHex("MD5", base64(password))
-    }
+    fun encodePassword(password: String): String =
+        encodePassword(password, embeddedNonce.orEmpty())
+
+    fun encodePassword(password: String, nonce: String): String =
+        when (transform) {
+            PasswordTransform.BASE64 -> base64(password)
+            PasswordTransform.MD5_HEX -> digestHex("MD5", password)
+            PasswordTransform.SHA256_HEX -> digestHex("SHA-256", password)
+            PasswordTransform.PLAIN -> password
+            PasswordTransform.BASE64_OF_MD5_HEX ->
+                base64(digestHex("MD5", password))
+            PasswordTransform.MD5_HEX_OF_BASE64 ->
+                digestHex("MD5", base64(password))
+            PasswordTransform.BASE64_MD5_NONCE ->
+                base64(digestHex("MD5", password) + nonce)
+            PasswordTransform.BASE64_NONCE_MD5 ->
+                base64(nonce + digestHex("MD5", password))
+            PasswordTransform.BASE64_PASSWORD_NONCE ->
+                base64(password + nonce)
+            PasswordTransform.BASE64_NONCE_PASSWORD ->
+                base64(nonce + password)
+        }
 
     private fun base64(value: String): String =
         Base64.getEncoder().encodeToString(value.toByteArray(Charsets.UTF_8))
@@ -100,7 +128,9 @@ data class LoginScheme(
     fun formBody(username: String, password: String, token: String?): String =
         listOfNotNull(
             userField to username,
-            passwordField to encodePassword(password),
+            passwordField to encodePassword(
+                password, embeddedNonce ?: token.orEmpty(),
+            ),
             languageField to language,
             token?.let { tokenField to it },
         ).joinToString("&") { (k, v) -> "${formEncode(k)}=${formEncode(v)}" }
@@ -159,24 +189,42 @@ object LoginSchemeDetector {
      * the rid construction often lives in an external script that is
      * not among the first few tags. Cap 8, fetched sequentially.
      */
-    fun scriptSources(html: String, basePath: String = "/"): List<String> {
-        val priority = listOf(
-            "login", "security", "md5", "sha", "rand", "encrypt", "auth",
-        )
-        return Regex("""<script[^>]+src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    /** Every same-host script src on the page, tag order, resolved. */
+    fun allScriptSources(html: String, basePath: String = "/"): List<String> =
+        Regex("""<script[^>]+src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .findAll(html)
             .map { it.groupValues[1].trim() }
             .filter { it.isNotEmpty() && !it.contains("://") }
             .map { resolvePath(it, basePath) }
             .distinct()
+            .toList()
+
+    fun scriptSources(html: String, basePath: String = "/"): List<String> {
+        val priority = listOf(
+            "login", "security", "md5", "sha", "rand", "encrypt", "auth",
+        )
+        return allScriptSources(html, basePath)
             .sortedBy { path ->
                 val lower = path.lowercase()
                 priority.indexOfFirst { lower.contains(it) }
                     .takeIf { it >= 0 } ?: priority.size
             }
-            .take(8)
-            .toList()
+            .take(12)
     }
+
+    /** Well-known library bundles that never carry login logic. */
+    fun isLibraryScript(path: String): Boolean {
+        val name = path.substringAfterLast('/').lowercase()
+        return listOf(
+            "jquery", "bootstrap", "angular", "react", "vue", "zepto",
+        ).any { name.contains(it) }
+    }
+
+    /** Inline/external function names, for diagnostics (names only). */
+    fun functionNames(text: String): List<String> =
+        Regex("""function\s+([A-Za-z_$][\w$]*)\s*\(""")
+            .findAll(text).map { it.groupValues[1] }
+            .distinct().take(24).toList()
 
     /**
      * Where a stub page sends the browser next: frame/iframe src,
@@ -248,12 +296,23 @@ object LoginSchemeDetector {
         // GetRandCnt nonce is the form token. Evidence either way:
         // an addParameter whose value is the nonce/cnt variable, or
         // the full marker set of that variant.
-        val nonceTokenField = params.firstOrNull { (_, expr) ->
-            expr.contains("GetRandCnt", ignoreCase = true) ||
-                Regex("""\bcnt\b""").containsMatchIn(expr)
+        val nonceTokenField = params.firstOrNull { (field, expr) ->
+            !field.equals("PassWord", ignoreCase = true) &&
+                !field.equals("Password", ignoreCase = true) &&
+                !field.equals("UserName", ignoreCase = true) &&
+                !field.equals("Language", ignoreCase = true) &&
+                (expr.contains("GetRandCnt", ignoreCase = true) ||
+                    Regex("""\bcnt\b""").containsMatchIn(expr))
         }?.first
+        val transform = detectTransform(text, params)
+        val nonceSalted = transform in setOf(
+            PasswordTransform.BASE64_MD5_NONCE,
+            PasswordTransform.BASE64_NONCE_MD5,
+            PasswordTransform.BASE64_PASSWORD_NONCE,
+            PasswordTransform.BASE64_NONCE_PASSWORD,
+        )
         val embeddedVariant = nonce != null && !ridHint && (
-            nonceTokenField != null || (
+            nonceTokenField != null || nonceSalted || (
                 text.contains("txt_Username") &&
                     text.contains("login.cgi", ignoreCase = true) &&
                     text.contains("base64encode", ignoreCase = true)
@@ -268,7 +327,7 @@ object LoginSchemeDetector {
         }
         val action = loginAction(text)
         return LoginScheme(
-            transform = detectTransform(text, params),
+            transform = transform,
             userField = paramField(params, "UserName", "Username") ?: "UserName",
             passwordField = paramField(params, "PassWord", "Password") ?: "PassWord",
             languageField = paramField(params, "Language") ?: "Language",
@@ -291,23 +350,48 @@ object LoginSchemeDetector {
                 embeddedToken(text)
             },
             noncePath = noncePath,
+            getRandCntPresent = text.contains("GetRandCnt", ignoreCase = true),
+            getRandCntShape = getRandCntShape(text),
         )
     }
 
     /**
-     * Nonce literal variants across old-panel builds: the documented
-     * `GetRandCnt() { return '…' }`, a `RandCnt = '…'` assignment, or
-     * a hidden rand/nonce input. Values are never logged.
+     * Nonce variants across old-panel builds. v1.0.5 diagnostics on
+     * the user's plain HG8245: `GetRandCnt` marker present in `/`
+     * (13,775 bytes, identical across fetches) yet nonce extraction
+     * failed — so the definition is NOT the documented plain
+     * `return '…'` literal within a few chars. Now resolved:
+     * return-variable (assignment inside the body or anywhere in
+     * page+scripts), concatenated literals, numeric literal,
+     * `hex_md5('…')`/`base64encode('…')` of a literal, arrow and
+     * window-assignment definitions, any rand/cnt/nonce-named
+     * assignment, and hidden rand/nonce inputs. Values never logged.
      */
     private fun embeddedNonce(text: String): String? {
+        getRandCntBody(text)?.let { body ->
+            returnExpression(body)?.let { expr ->
+                evalStringExpr(expr, body, text, 0)
+                    ?.takeIf { it.length >= 8 && !it.contains('<') }
+                    ?.let { return it }
+            }
+        }
+        // Arrow definition: GetRandCnt = () => '…' / => ('…' + '…')
         Regex(
-            """GetRandC(?:nt|ount)\s*(?:\(\s*\)|=\s*function\s*\(\s*\))\s*\{[^}]{0,80}?return\s*\(?\s*['"]([^'"]+)['"]""",
+            """GetRandC(?:nt|ount)\s*=\s*(?:\(\s*\)|[A-Za-z_$][\w$]*)\s*=>\s*([^;\n]{1,200})""",
             RegexOption.IGNORE_CASE,
-        ).find(text)?.groupValues?.get(1)?.trim()
-            ?.takeIf { it.length >= 8 }?.let { return it }
+        ).find(text)?.groupValues?.get(1)?.let { expr ->
+            evalStringExpr(expr, text, text, 0)
+                ?.takeIf { it.length >= 8 }?.let { return it }
+        }
+        // Any rand/cnt/nonce-named assignment of a literal/concat.
         Regex(
-            """\b(?:RandCnt|RandCount|Nonce)\s*=\s*['"]([A-Za-z0-9+/=_-]{8,})['"]""",
-        ).find(text)?.groupValues?.get(1)?.let { return it }
+            """\b([A-Za-z_$][\w$]*(?:rand|cnt|nonce)[\w$]*)\s*=\s*([^;\n]{1,200})""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(text).forEach { match ->
+            evalStringExpr(match.groupValues[2], text, text, 0)
+                ?.takeIf { it.length >= 8 && !it.contains('<') }
+                ?.let { return it }
+        }
         return Regex(
             """<input[^>]+(?:name|id)\s*=\s*["'][^"']*(?:rand|nonce)[^"']*["'][^>]*>""",
             RegexOption.IGNORE_CASE,
@@ -315,6 +399,172 @@ object LoginSchemeDetector {
             Regex("""value\s*=\s*["']([^"']+)["']""")
                 .find(tag.value)?.groupValues?.get(1)?.trim()
         }.firstOrNull { it.length >= 8 && !it.contains('<') }
+    }
+
+    /** Body of the GetRandCnt definition, brace-matched, or null. */
+    private fun getRandCntBody(text: String): String? {
+        val def = Regex(
+            """(?:function\s+GetRandC(?:nt|ount)\s*\([^)]*\)""" +
+                """|(?:window\.|var\s+|let\s+|const\s+)?GetRandC(?:nt|ount)\s*=\s*function\s*\([^)]*\))""" +
+                """\s*\{""",
+            RegexOption.IGNORE_CASE,
+        ).find(text) ?: return null
+        var depth = 1
+        var i = def.range.last + 1
+        val start = i
+        while (i < text.length && depth > 0) {
+            when (text[i]) {
+                '{' -> depth++
+                '}' -> depth--
+            }
+            i++
+        }
+        return text.substring(start, (i - 1).coerceAtLeast(start))
+    }
+
+    private fun returnExpression(body: String): String? =
+        Regex("""return\s+([^;\n}]{1,240})""")
+            .find(body)?.groupValues?.get(1)?.trim()
+
+    /**
+     * Shape of the GetRandCnt definition for diagnostics — kind and
+     * lengths/names only, never the nonce value.
+     */
+    fun getRandCntShape(text: String): String {
+        val body = getRandCntBody(text)
+            ?: return if (text.contains("GetRandCnt", ignoreCase = true)) {
+                "called only, not defined in fetched sources"
+            } else {
+                "absent"
+            }
+        val expr = returnExpression(body)
+            ?: return "defined, no return found"
+        val value = evalStringExpr(expr, body, text, 0)
+        val kind = when {
+            Regex("""^\(?\s*['"]""").containsMatchIn(expr) &&
+                expr.contains('+') -> "return concat"
+            Regex("""^\(?\s*['"]""").containsMatchIn(expr) ->
+                "return literal"
+            Regex("""^[A-Za-z_$][\w$]*$""").matches(expr.trim()) ->
+                "return variable ${expr.trim()}"
+            expr.contains("hex_md5", ignoreCase = true) ->
+                "return hex_md5 expression"
+            expr.contains("base64encode", ignoreCase = true) ->
+                "return base64encode expression"
+            Regex("""^\d+$""").matches(expr.trim()) -> "return number"
+            else -> "return expression"
+        }
+        return kind + (value?.let { " len ${it.length}" } ?: " unresolved")
+    }
+
+    /**
+     * Evaluates the small string-expression subset old-panel JS uses
+     * for the nonce: literals, `+` concatenation, variables resolved
+     * from assignments (scope first, then whole text), numbers, and
+     * hex_md5/base64encode of a resolvable argument. Null when the
+     * expression needs real JS execution.
+     */
+    private fun evalStringExpr(
+        rawExpr: String,
+        scope: String,
+        wholeText: String,
+        depth: Int,
+    ): String? {
+        if (depth > 4) return null
+        var expr = rawExpr.trim().removeSuffix(";").trim()
+        // Strip one layer of wrapping parentheses.
+        if (expr.startsWith("(") && expr.endsWith(")") &&
+            matchingParen(expr) == expr.lastIndex
+        ) {
+            expr = expr.substring(1, expr.lastIndex).trim()
+        }
+        // Top-level concatenation.
+        val parts = splitTopLevelPlus(expr)
+        if (parts.size > 1) {
+            val values = parts.map {
+                evalStringExpr(it, scope, wholeText, depth + 1)
+                    ?: return null
+            }
+            return values.joinToString("")
+        }
+        Regex("""^'([^']*)'$""").matchEntire(expr)?.let {
+            return it.groupValues[1]
+        }
+        Regex("""^"([^"]*)"$""").matchEntire(expr)?.let {
+            return it.groupValues[1]
+        }
+        if (Regex("""^\d+$""").matches(expr)) return expr
+        Regex(
+            """^(?:hex_md5|base64encode)\s*\((.*)\)$""",
+            RegexOption.IGNORE_CASE,
+        ).matchEntire(expr)?.let { match ->
+            val inner = evalStringExpr(
+                match.groupValues[1], scope, wholeText, depth + 1,
+            ) ?: return null
+            return if (expr.startsWith("hex_md5", ignoreCase = true)) {
+                MessageDigest.getInstance("MD5")
+                    .digest(inner.toByteArray(Charsets.UTF_8))
+                    .joinToString("") { "%02x".format(it) }
+            } else {
+                Base64.getEncoder()
+                    .encodeToString(inner.toByteArray(Charsets.UTF_8))
+            }
+        }
+        // Bare variable: resolve from assignments, scope then whole.
+        if (Regex("""^[A-Za-z_$][\w$]*$""").matches(expr)) {
+            for (source in listOf(scope, wholeText)) {
+                Regex(
+                    """\b${Regex.escape(expr)}\s*=\s*([^;\n]{1,240})""",
+                ).findAll(source).forEach { assign ->
+                    val rhs = assign.groupValues[1].trim()
+                    if (!rhs.contains("GetRandCnt", ignoreCase = true)) {
+                        evalStringExpr(rhs, scope, wholeText, depth + 1)
+                            ?.let { return it }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun matchingParen(expr: String): Int {
+        var depth = 0
+        var quote: Char? = null
+        for (i in expr.indices) {
+            val c = expr[i]
+            when {
+                quote != null -> if (c == quote) quote = null
+                c == '\'' || c == '"' -> quote = c
+                c == '(' -> depth++
+                c == ')' -> {
+                    depth--
+                    if (depth == 0) return i
+                }
+            }
+        }
+        return -1
+    }
+
+    private fun splitTopLevelPlus(expr: String): List<String> {
+        val parts = mutableListOf<String>()
+        var depth = 0
+        var quote: Char? = null
+        var start = 0
+        for (i in expr.indices) {
+            val c = expr[i]
+            when {
+                quote != null -> if (c == quote) quote = null
+                c == '\'' || c == '"' -> quote = c
+                c == '(' -> depth++
+                c == ')' -> depth--
+                c == '+' && depth == 0 -> {
+                    parts += expr.substring(start, i)
+                    start = i + 1
+                }
+            }
+        }
+        parts += expr.substring(start)
+        return parts.map { it.trim() }.filter { it.isNotEmpty() }
     }
 
     /** Endpoint the page JS fetches the nonce from, if it references one. */
@@ -360,6 +610,29 @@ object LoginSchemeDetector {
             ?: Regex("""['"]PassWord['"]\s*[:=]\s*([^,;]{0,120})""")
                 .find(text)?.groupValues?.get(1)
         val scope = assignment ?: text
+        // Nonce-salted variants: base64encode(hex_md5(pwd) + cnt) etc.
+        // Only from the actual PassWord expression, never page-wide.
+        if (assignment != null &&
+            (Regex("""\bcnt\b""").containsMatchIn(assignment) ||
+                assignment.contains("GetRandCnt", ignoreCase = true))
+        ) {
+            val lower = assignment.lowercase()
+            val md5At2 = lower.indexOf("md5")
+            val cntAt = Regex("""\bcnt\b|getrandcnt""")
+                .find(lower)?.range?.first ?: -1
+            val pwdAt = lower.indexOf("password")
+                .takeIf { it >= 0 } ?: lower.indexOf("getvalue")
+            if (lower.contains("base64encode")) {
+                return when {
+                    md5At2 >= 0 && cntAt > md5At2 ->
+                        PasswordTransform.BASE64_MD5_NONCE
+                    md5At2 >= 0 -> PasswordTransform.BASE64_NONCE_MD5
+                    pwdAt >= 0 && cntAt > pwdAt ->
+                        PasswordTransform.BASE64_PASSWORD_NONCE
+                    else -> PasswordTransform.BASE64_NONCE_PASSWORD
+                }
+            }
+        }
         val base64At = scope.indexOf("base64encode", ignoreCase = true)
         val md5At = Regex("""(?:hex_)?md5\s*\(""", RegexOption.IGNORE_CASE)
             .find(scope)?.range?.first ?: -1

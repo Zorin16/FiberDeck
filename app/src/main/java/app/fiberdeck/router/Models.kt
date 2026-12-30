@@ -162,6 +162,16 @@ sealed class RouterException(message: String) : Exception(message) {
 
     class HttpError(val code: Int, val path: String) :
         RouterException("Router returned HTTP $code for $path")
+
+    /**
+     * The login page clearly carries a mechanism the app could not
+     * read (e.g. `GetRandCnt` present but its nonce not extractable).
+     * Raised BEFORE any credential attempt is sent, so a detection
+     * miss never burns one of the few attempts before lockout; the
+     * attached diagnostics say exactly what shape was seen.
+     */
+    class SchemeNotUnderstood :
+        RouterException("Login scheme not understood; no attempt sent")
 }
 
 /** Plain-language failure shape for diagnostics; never includes payloads. */

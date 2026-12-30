@@ -127,6 +127,17 @@ class RouterClient(
             actionPath = scheme.loginPath,
             queryKeys = scheme.loginQueryKeys(),
         )
+        diag.note("GetRandCnt definition: ${scheme.getRandCntShape}")
+        if (scheme.getRandCntPresent && scheme.embeddedNonce == null &&
+            scheme.mode == LoginMode.NO_TOKEN_FORM
+        ) {
+            // The page clearly has a nonce mechanism we still cannot
+            // read. Submitting token-less already failed twice on
+            // this firmware and burns lockout attempts — stop here,
+            // send nothing, and let diagnostics name the shape.
+            diag.note("no credential attempt sent (nonce unreadable)")
+            fail(RouterException.SchemeNotUnderstood(), diag)
+        }
         if (scheme.mode == LoginMode.COOKIE_RID) {
             loginCookieRid(scheme, loginPagePath, diag)
             return
@@ -227,19 +238,109 @@ class RouterClient(
                 response.body, response.header("Location"),
             ),
         )
+        if (isLoginSuccess(response)) {
+            loggedIn = true
+            return
+        }
+        // v1.0.5 evidence: submit answered 455 bytes titled
+        // "Waiting..." — an interstitial that refreshes/redirects
+        // after login processing, not a verdict. Declaring rejected
+        // there may misjudge a successful login. Follow it (plain
+        // GETs, same session cookie, no second credential attempt)
+        // and verify the session before deciding.
+        if (isWaitingPage(response)) {
+            if (followWaiting(response, diag)) {
+                loggedIn = true
+                return
+            }
+        }
+        parseLockout(response.body)?.let { fail(it, diag) }
+        fail(RouterException.BadCredentials(detail), diag)
+    }
+
+    private fun isLoginSuccess(response: HttpResponse): Boolean {
         val sid = http.cookieHeader()?.contains("sid=") == true
         val body = response.body
         val location = response.header("Location").orEmpty()
-        when {
-            sid || body.contains("index.asp") ||
-                location.contains("index.asp") ||
-                body.contains("<frameset", ignoreCase = true) ->
-                loggedIn = true
-            else -> {
-                parseLockout(body)?.let { fail(it, diag) }
-                fail(RouterException.BadCredentials(detail), diag)
+        val loginFormAgain = body.contains("txt_Password") ||
+            (body.contains("PassWord") && body.contains("login.cgi", true))
+        return sid || body.contains("<frameset", ignoreCase = true) ||
+            location.contains("index.asp") ||
+            (body.contains("index.asp") && !loginFormAgain &&
+                !isWaitingPage(response))
+    }
+
+    private fun isWaitingPage(response: HttpResponse): Boolean {
+        val title = LoginDiagnostics.pageTitle(response.body)
+            ?.trim().orEmpty()
+        return title.equals("Waiting...", ignoreCase = true) ||
+            title.equals("Waiting", ignoreCase = true) ||
+            (response.body.contains("waiting", ignoreCase = true) &&
+                LoginSchemeDetector.embeddedLinks(response.body).isNotEmpty() &&
+                !response.body.contains("txt_Password"))
+    }
+
+    /**
+     * Follows a Waiting... interstitial: its meta-refresh / JS /
+     * Location target first, then a session-verification fetch of
+     * /index.asp. True only when an authenticated shape answers;
+     * a login form again means the attempt was rejected.
+     */
+    private fun followWaiting(
+        first: HttpResponse,
+        diag: LoginDiagnostics,
+    ): Boolean {
+        var current = first
+        repeat(3) { hop ->
+            val targets = mutableListOf<String>()
+            current.header("Location")?.let { location ->
+                if (!location.contains("://")) {
+                    targets += LoginSchemeDetector.resolvePath(location, "/")
+                }
             }
+            targets += LoginSchemeDetector.embeddedLinks(current.body, "/")
+            val target = targets.firstOrNull() ?: "/index.asp"
+            if (loginPacingMs > 0) Thread.sleep(1_500)
+            val next = try {
+                http.request(
+                    "GET", target,
+                    headers = panelHeaders("/login.cgi"),
+                    retryOnStaleConnection = false,
+                    readTimeoutMs = 8_000,
+                )
+            } catch (e: IOException) {
+                diag.note(
+                    "waiting follow ${hop + 1}: GET " +
+                        "${LoginDiagnostics.cleanPath(target)} -> " +
+                        failureKind(e),
+                )
+                return false
+            }
+            diag.note(
+                "waiting follow ${hop + 1}: GET " +
+                    "${LoginDiagnostics.cleanPath(target)} -> HTTP " +
+                    "${next.code}, ${next.bodyBytes.size} bytes, shape: " +
+                    LoginDiagnostics.responseShape(
+                        next.body, next.header("Location"),
+                    ),
+            )
+            if (isLoginSuccess(next)) return true
+            if (next.body.contains("txt_Password") ||
+                (next.body.contains("PassWord") &&
+                    next.body.contains("login.cgi", ignoreCase = true))
+            ) {
+                return false
+            }
+            if (!isWaitingPage(next)) {
+                // Neither success nor login form: one verification
+                // fetch decides (authenticated page vs bounce).
+                if (target == "/index.asp") return false
+                current = next
+                return@repeat
+            }
+            current = next
         }
+        return false
     }
 
     /**
@@ -385,9 +486,39 @@ class RouterClient(
             diag.note("no login page found; using documented defaults")
             return LoginScheme() to pagePath
         }
+        val allScripts = LoginSchemeDetector.allScriptSources(html, pagePath)
+        diag.note(
+            "scripts seen: " +
+                if (allScripts.isEmpty()) "none"
+                else allScripts.joinToString(", ") {
+                    LoginDiagnostics.cleanPath(it)
+                },
+        )
+        val toFetch = LoginSchemeDetector.scriptSources(html, pagePath)
+        for (src in allScripts) {
+            when {
+                src !in toFetch -> diag.note(
+                    "script skipped ${LoginDiagnostics.cleanPath(src)}" +
+                        " (beyond fetch cap)",
+                )
+                LoginSchemeDetector.isLibraryScript(src) -> diag.note(
+                    "script skipped ${LoginDiagnostics.cleanPath(src)}" +
+                        " (library bundle)",
+                )
+            }
+        }
         val scripts = mutableListOf<String>()
         var consecutiveFailures = 0
-        for (src in LoginSchemeDetector.scriptSources(html, pagePath)) {
+        var stoppedEarly = false
+        for (src in toFetch) {
+            if (LoginSchemeDetector.isLibraryScript(src)) continue
+            if (stoppedEarly) {
+                diag.note(
+                    "script skipped ${LoginDiagnostics.cleanPath(src)}" +
+                        " (server struggling)",
+                )
+                continue
+            }
             val response = try {
                 http.request(
                     "GET", src,
@@ -405,8 +536,8 @@ class RouterClient(
                     diag.fetch(src, response.code, response.bodyBytes.size)
                 }
                 // One bad script is non-fatal; two in a row means the
-                // old server is struggling — stop and go to login.
-                if (++consecutiveFailures >= 2) break
+                // old server is struggling — stop fetching, go login.
+                if (++consecutiveFailures >= 2) stoppedEarly = true
                 continue
             }
             consecutiveFailures = 0
@@ -414,6 +545,18 @@ class RouterClient(
             diag.markers(src, LoginSchemeDetector.markersIn(response.body))
             scripts += response.body
         }
+        val allText = (listOf(html) + scripts).joinToString("\n")
+        diag.note(
+            "inline functions: " +
+                LoginSchemeDetector.functionNames(allText)
+                    .joinToString(", ").ifEmpty { "none" },
+        )
+        diag.note(
+            "addParameter fields: " +
+                LoginSchemeDetector.addParameters(allText)
+                    .map { it.first }.distinct()
+                    .joinToString(", ").ifEmpty { "none" },
+        )
         return LoginSchemeDetector.detect(html, scripts) to pagePath
     }
 

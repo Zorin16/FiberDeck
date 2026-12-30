@@ -1614,6 +1614,11 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 "Check the gateway address."
         is RouterException.HttpError ->
             "Router returned HTTP ${e.code}. Try connecting again."
+        is RouterException.SchemeNotUnderstood ->
+            "FiberDeck could not read this router's login scheme, so it " +
+                "did NOT send a login attempt (your password was not " +
+                "tried and cannot lock). Tap Copy login diagnostics " +
+                "and send that text."
     }
 
     override fun onCleared() {
