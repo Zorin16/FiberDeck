@@ -1626,7 +1626,7 @@ class RouterClient(
 
     /**
      * Bodies of external scripts a page references. On V1R006 the WAN
-     * data itself lives in /common/*.asp script includes
+     * data itself lives in /common/ .asp script includes
      * (wan_list.asp, wan_address_acquire.asp, ont_state.asp, …), so
      * .asp includes are fetched too, not just .js. Each is recorded
      * in diagnostics by shape only.
