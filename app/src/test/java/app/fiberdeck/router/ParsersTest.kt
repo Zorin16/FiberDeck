@@ -68,6 +68,118 @@ class ParsersTest {
     }
 
     @Test
+    fun `st constructor definition maps fields exactly`() {
+        val html = """
+            <script>
+            function stDeviceInfo(domain,SerialNumber,HardwareVersion,SoftwareVersion,ModelName)
+            { this.domain = domain; this.SerialNumber = SerialNumber;
+              this.HardwareVersion = HardwareVersion;
+              this.SoftwareVersion = SoftwareVersion; this.ModelName = ModelName; }
+            var DeviceInfo = new stDeviceInfo("InternetGatewayDevice.DeviceInfo",
+              "4857544312345678","VER.A","V1R006C00S100","HG8245");
+            function stOpticInfo(domain,RxPower,TxPower,Voltage,Temperature,BiasCurrent)
+            { this.domain = domain; this.RxPower = RxPower; this.TxPower = TxPower;
+              this.Voltage = Voltage; this.Temperature = Temperature;
+              this.BiasCurrent = BiasCurrent; }
+            var OpticInfo = new stOpticInfo("x","-19.42","2.31","3298","41","12");
+            </script>
+        """.trimIndent()
+        val records = Parsers.jsRecords(html)
+        val device = records.first { it.constructor == "stDeviceInfo" }
+        assertEquals("HG8245", device.fields["ModelName"])
+        assertEquals("V1R006C00S100", device.fields["SoftwareVersion"])
+        val optic = records.first { it.constructor == "stOpticInfo" }
+        assertEquals("-19.42", optic.fields["RxPower"])
+        assertEquals("2.31", optic.fields["TxPower"])
+    }
+
+    @Test
+    fun `USERDevice record fields map by definition`() {
+        val html = """
+            <script>
+            function USERDevice(domain,IpAddr,MacAddr,Port,IpType,DevType,DevStatus,PortType,Time,HostName)
+            { this.domain=domain; this.IpAddr=IpAddr; this.MacAddr=MacAddr;
+              this.Port=Port; this.DevStatus=DevStatus; this.PortType=PortType;
+              this.Time=Time; this.HostName=HostName; }
+            var UserDevinfo = new Array(new USERDevice("d","192.168.100.5",
+              "AA:BB:CC:DD:EE:FF","SSID1","IPv4","DHCP","Online","WLAN",
+              "01:02:03","Galaxy Phone"), null);
+            </script>
+        """.trimIndent()
+        val record = Parsers.jsRecords(html).single()
+        assertEquals("192.168.100.5", record.fields["IpAddr"])
+        assertEquals("Galaxy Phone", record.fields["HostName"])
+        assertEquals("Online", record.fields["DevStatus"])
+    }
+
+    @Test
+    fun `CurrentWan property assignments parse and templates are rejected`() {
+        val html = """
+            <script>
+            var CurrentWan = new Object();
+            CurrentWan.Name = '1_INTERNET_R_VID_100';
+            CurrentWan.Status = 'Connected';
+            CurrentWan.IPv4IPAddress = '10.20.30.40';
+            CurrentWan.Gateway = '10.20.30.1';
+            CurrentWan.DNSServers = '8.8.8.8,1.1.1.1';
+            document.write('<td>Status</td><td>'+ChangeLanguageWanStatus(CurrentWan.Status)+'</td>');
+            document.write('<td>IP</td><td>'+CurrentWan.IPv4IPAddress+'</td>');
+            </script>
+            <table><tr><td>Status:</td><td>'+ChangeLanguageWanStatus('Disconnected')+'</td></tr></table>
+        """.trimIndent()
+        val props = Parsers.propertyAssignments(html)["CurrentWan"]!!
+        assertEquals("Connected", props["Status"])
+        assertEquals("10.20.30.40", props["IPv4IPAddress"])
+        // Raw JS template fragments never become label values.
+        val labels = Parsers.labelValues(html)
+        assertNull(labels["status"])
+        assertNull(Parsers.cleanValue("'+ChangeLanguageWanStatus(CurrentWan.Status)+'"))
+        assertNull(Parsers.cleanValue("'+CurrentWan.IPv4IPAddress + '"))
+        assertNull(Parsers.cleanValue("'+/-/+'"))
+        assertEquals("Connected", Parsers.cleanValue("Connected"))
+    }
+
+    @Test
+    fun `frameset sources and menu links harvest recursively by path`() {
+        val index = """
+            <frameset><frame src="html/top.asp"><frame name="menu" src="/html/menu.asp">
+            <frame src="../main.asp"></frameset>
+        """.trimIndent()
+        assertEquals(
+            listOf("/html/top.asp", "/html/menu.asp", "/main.asp"),
+            Parsers.frameSources(index, "/index.asp"),
+        )
+        val menu = """
+            <a href="../status/deviceinfo.asp">Device</a>
+            <script>var m = ['/html/wlan/wlanbasic.asp','html/security/ipoutgoing.asp'];</script>
+        """.trimIndent()
+        val links = Parsers.harvestAspPaths(menu, "/html/menu.asp")
+        assertEquals(true, links.contains("/html/status/deviceinfo.asp"))
+        assertEquals(true, links.contains("/html/wlan/wlanbasic.asp"))
+        assertEquals(true, links.contains("/html/security/ipoutgoing.asp"))
+    }
+
+    @Test
+    fun `page shape diagnostics redact values`() {
+        val html = """
+            <script>
+            function stDeviceInfo(domain,SerialNumber,ModelName)
+            { this.domain=domain; this.SerialNumber=SerialNumber; this.ModelName=ModelName; }
+            var d = new stDeviceInfo("InternetGatewayDevice.DeviceInfo","4857544312345678","HG8245");
+            CurrentWan.Status = 'Connected';
+            CurrentWan.IPv4IPAddress = '10.20.30.40';
+            </script>
+        """.trimIndent()
+        val shape = Parsers.pageShapeLines(html).joinToString("\n")
+        assertEquals(true, shape.contains("def stDeviceInfo(domain,SerialNumber,ModelName)"))
+        assertEquals(true, shape.contains("enum:Connected"))
+        assertEquals(true, shape.contains("ipv4"))
+        assertEquals(false, shape.contains("4857544312345678"))
+        assertEquals(false, shape.contains("10.20.30.40"))
+        assertEquals(false, shape.contains("HG8245"))
+    }
+
+    @Test
     fun `empty and garbage pages yield no objects`() {
         assertEquals(0, Parsers.jsObjects("<html><body>404</body></html>").size)
         assertEquals(0, Parsers.labelValues("").size)

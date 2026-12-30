@@ -1,6 +1,7 @@
 package app.fiberdeck.router
 
 import app.fiberdeck.router.Parsers.find
+import app.fiberdeck.router.Parsers.pick
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -1024,7 +1025,15 @@ class RouterClient(
         }
         val line = "probe $feature ${LoginDiagnostics.cleanPath(path)} -> $shape"
         if (line !in probeLog) probeLog += line
-        while (probeLog.size > 120) probeLog.removeAt(0)
+        // Decisive shape for pages that actually loaded: constructor
+        // definitions + argument shapes + property shapes, redacted.
+        if (body != null && code in 200..299 && body.isNotBlank()) {
+            for (shapeLine in Parsers.pageShapeLines(body)) {
+                val entry = "  ${LoginDiagnostics.cleanPath(path)} $shapeLine"
+                if (entry !in probeLog) probeLog += entry
+            }
+        }
+        while (probeLog.size > 400) probeLog.removeAt(0)
     }
 
     /** One complete redacted report: login scheme + feature probes. */
@@ -1035,6 +1044,12 @@ class RouterClient(
             appendLine("none yet (connect first, then open each tab once)")
         } else {
             probeLog.forEach { appendLine(it) }
+        }
+        appendLine("--- menu discovery ---")
+        if (menuTreeLog.isEmpty()) {
+            appendLine("none yet")
+        } else {
+            menuTreeLog.forEach { appendLine(it) }
         }
         appendLine(
             "discovered pages: " +
@@ -1151,7 +1166,7 @@ class RouterClient(
     }
 
     private fun snapshotLocked(): RouterSnapshot {
-        discoveredPages = discoverPages()
+        if (discoveredPages.isEmpty()) discoveredPages = discoverPages()
         return RouterSnapshot(
             deviceInfo = fetchDeviceInfo(),
             wan = fetchWan(),
@@ -1169,141 +1184,194 @@ class RouterClient(
      */
     private var discoveredPages: List<String> = emptyList()
 
+    /** Redacted menu walk (path -> frame/link count) for diagnostics. */
+    internal val menuTreeLog = mutableListOf<String>()
+
+    /**
+     * Recursive frameset/menu discovery. /index.asp on this panel is a
+     * 2242-byte frameset (title HUAWEI); the real menu lives in its
+     * frame srcs (top/left/menu), and feature pages hide one level
+     * deeper still. Breadth-first, bounded (depth 3, 40 fetches),
+     * menu-like pages first. Result is cached for the session and
+     * feature pages are identified by path keywords.
+     */
     private fun discoverPages(): List<String> {
         val found = LinkedHashSet<String>()
-        fun harvest(body: String, basePath: String) {
-            Regex("""["']([^"'\s]+\.asp[^"']*)["']""", RegexOption.IGNORE_CASE)
-                .findAll(body)
-                .forEach { match ->
-                    val raw = match.groupValues[1].substringBefore('?').trim()
-                    val normalized = when {
-                        raw.startsWith("http://") || raw.startsWith("https://") ->
-                            "/" + raw.substringAfter("://").substringAfter('/', "")
-                        raw.startsWith("/") -> raw
-                        raw.startsWith("../") -> {
-                            // Resolve ../ against the linking page's directory.
-                            var dir = basePath.substringBeforeLast('/', "")
-                            var rest = raw
-                            while (rest.startsWith("../")) {
-                                dir = dir.substringBeforeLast('/', "")
-                                rest = rest.removePrefix("../")
-                            }
-                            "$dir/$rest"
-                        }
-                        raw.startsWith("html/") -> "/$raw"
-                        else -> {
-                            val dir = basePath.substringBeforeLast('/', "")
-                            if (dir.isEmpty()) "/$raw" else "$dir/$raw"
-                        }
-                    }
-                    if (normalized.length > 5) found.add(normalized)
+        val visited = mutableSetOf<String>()
+        val queue = ArrayDeque<Pair<String, Int>>()
+        listOf(
+            "/index.asp", "/html/index.asp", "/frame.asp",
+            "/html/frame.asp", "/menu.asp", "/html/menu.asp",
+        ).forEach { queue.add(it to 0) }
+        var fetches = 0
+        while (queue.isNotEmpty() && fetches < 40) {
+            val (path, depth) = queue.removeFirst()
+            if (!visited.add(path)) continue
+            val response = runCatching { fetch(path) }.getOrNull() ?: continue
+            fetches++
+            if (response.code !in 200..299 || response.body.isBlank()) continue
+            val frames = Parsers.frameSources(response.body, path)
+            val links = Parsers.harvestAspPaths(response.body, path)
+            val line = "menu $path -> frames ${frames.size}, links ${links.size}" +
+                if (frames.isNotEmpty()) {
+                    " [" + frames.joinToString(", ") + "]"
+                } else {
+                    ""
                 }
+            if (line !in menuTreeLog) menuTreeLog += line
+            found.addAll(frames)
+            found.addAll(links)
+            if (depth < 3) {
+                val next = (frames + links).filter { candidate ->
+                    candidate !in visited && isMenuLike(candidate)
+                }.distinct()
+                // Frames first: they carry the menu tree.
+                next.sortedByDescending { it in frames }
+                    .forEach { queue.add(it to depth + 1) }
+            }
+            // One good frameset walk is enough; do not burn the old
+            // single-threaded server on every seed once pages are known.
+            if (found.size >= 8 && depth == 0 && frames.isEmpty()) break
         }
-        for (seed in listOf("/index.asp", "/html/index.asp", "/frame.asp", "/html/frame.asp", "/menu.asp", "/html/menu.asp", "/")) {
-            val response = runCatching { fetch(seed) }.getOrNull() ?: continue
-            if (response.code !in 200..299) continue
-            harvest(response.body, seed)
-            if (found.isNotEmpty()) break
-        }
-        // Second level (Batch 2): config pages hide behind menu/frame
-        // pages, so follow a bounded set of those and harvest their links.
-        val menuPages = found.filter { path ->
-            listOf("menu", "frame", "nav", "top", "left", "index")
-                .any { path.contains(it, ignoreCase = true) }
-        }.take(10)
-        for (menuPath in menuPages) {
-            val response = runCatching { fetch(menuPath) }.getOrNull() ?: continue
-            if (response.code in 200..299) harvest(response.body, menuPath)
-        }
+        identifyFeaturePages(found)
         return found.toList()
+    }
+
+    private fun isMenuLike(path: String): Boolean =
+        listOf(
+            "menu", "frame", "nav", "top", "left", "index", "main",
+            "tree", "home", "status", "advanced", "system", "security",
+            "wlan", "lan", "wan",
+        ).any { path.contains(it, ignoreCase = true) }
+
+    /** Maps discovered paths to features by path keywords. */
+    private fun identifyFeaturePages(pages: Set<String>) {
+        val rules = listOf(
+            "device information" to listOf("deviceinfo", "devinfo"),
+            "WAN information" to listOf("waninfo"),
+            "optical information" to listOf("opticinfo", "opticalinfo"),
+            "connected devices" to listOf("userdevinfo", "lanuserinfo"),
+            "wifi basic" to listOf("wlanbasic"),
+            "wifi advanced" to listOf("wlanadvanced"),
+            "mac filter" to listOf("wlanmacfilter", "macfilter"),
+            "ip filter" to listOf("ipoutgoing", "ipfilter", "ipincoming"),
+            "dhcp static" to listOf("dhcpstatic"),
+            "dhcp server" to listOf("dhcpserver", "lanhostconfig"),
+            "parental" to listOf("parentalcontrol", "urlfilter"),
+            "reboot" to listOf("reset", "reboot", "restart"),
+            "modify password" to listOf("modifypassword", "changepassword"),
+            "traffic" to listOf("traffic", "statistics", "ethinfo", "poninfo"),
+        )
+        for ((feature, keywords) in rules) {
+            if (identifiedPages.containsKey(feature)) continue
+            pages.firstOrNull { path ->
+                keywords.any { path.contains(it, ignoreCase = true) }
+            }?.let { identifiedPages[feature] = it }
+        }
     }
 
     /** Discovered pages whose path mentions [keyword], then static guesses. */
     private fun candidates(keyword: String, vararg static: String): List<String> {
         val discovered = discoveredPages.filter {
             it.contains(keyword, ignoreCase = true)
-        }
+        }.sortedByDescending { it.contains("/status/", ignoreCase = true) }
         return (discovered + static.toList()).distinct()
     }
 
     // ---- per-feature fetches + mapping -----------------------------------
-    // Candidate paths: devices page is HIGH confidence (multiple sources);
-    // the rest are firmware-family candidates pending on-device capture.
-    // See PROTOCOL.md.
+    // Confirmed on the user's plain HG8245 (2026-12-30 diagnostics):
+    //   /html/status/deviceinfo.asp  (ONTUserService, ONTInfo, stDeviceInfo)
+    //   /html/status/waninfo.asp     (PONPackageInfo, dhcpmainst, stLanHostInfo)
+    //   /html/status/opticinfo.asp   (stOpticInfo)
+    //   /html/status/userdevinfo.asp (USERDevice)
+    // Status paths go first; discovered menu pages precede static guesses.
 
-    private fun fetchDevices(): PageResult<List<ConnectedDevice>> {
-        // This priming request makes some firmware refresh device state.
-        runCatching { fetch("/html/bbsp/common/lanuserinfo.asp") }
-            .onFailure { if (it is RouterException.SessionExpired) throw it }
-        return fetchFirst(
-            feature = "connected devices",
-            candidates = candidates(
-                "userdev",
-                "/html/bbsp/common/GetLanUserDevInfo.asp",
-                "/html/bbsp/userdevinfo/userdevinfo.asp",
-                "/html/bbsp/common/userdevinfo.asp",
-                "/html/status/userdevinfo.asp",
-                "/html/userdevinfo.asp",
-                "/html/bbsp/common/lanuserinfo.asp",
-                "/html/status/lanuserinfo.asp",
-            ),
-        ) { body -> parseUserDevices(body) }
-    }
+    private fun fetchDevices(): PageResult<List<ConnectedDevice>> = fetchFirst(
+        feature = "connected devices",
+        candidates = candidates(
+            "userdev",
+            "/html/status/userdevinfo.asp",
+            "/html/bbsp/common/GetLanUserDevInfo.asp",
+            "/html/bbsp/userdevinfo/userdevinfo.asp",
+            "/html/bbsp/common/userdevinfo.asp",
+            "/html/userdevinfo.asp",
+            "/html/status/lanuserinfo.asp",
+            "/html/bbsp/common/lanuserinfo.asp",
+        ),
+    ) { body -> parseUserDevices(body) }
 
     private fun parseUserDevices(body: String): List<ConnectedDevice>? {
-        val objects = Parsers.jsObjects(body, "USERDevice")
-            .ifEmpty { Parsers.jsObjects(body, "UserDev") }
-            // Old-panel fallback: any constructor row carrying both a
-            // MAC and an IPv4 is a device row, whatever its name.
-            .ifEmpty {
-                Parsers.jsObjects(body).filter { obj ->
-                    obj.args.any { Parsers.findMac(it) != null } &&
-                        obj.args.any { Parsers.findIpv4(it) != null }
-                }
+        val records = Parsers.jsRecords(body).filter {
+            it.constructor.contains("USERDevice", true) ||
+                it.constructor.contains("UserDev", true)
+        }.ifEmpty {
+            Parsers.jsRecords(body).filter { record ->
+                record.args.any { Parsers.findMac(it) != null } &&
+                    record.args.any { Parsers.findIpv4(it) != null }
             }
-        if (objects.isEmpty()) return null
-        return objects.map { obj ->
-            val a = obj.args
-            // Documented order (MEDIUM-HIGH): Domain, IpAddr, MacAddr, Port,
-            // IpType, DevType, DevStatus, PortType, Time, HostName,
-            // IPv4Enabled, IPv6Enabled, DeviceType.
-            fun arg(i: Int): String? = a.getOrNull(i)?.takeIf { it.isNotBlank() && it != "--" }
-            val port = arg(3)
-            val portType = arg(7)
+        }
+        if (records.isEmpty()) return null
+        val devices = records.mapNotNull { record ->
+            val f = record.fields
+            val a = record.args
+            fun arg(i: Int): String? =
+                Parsers.cleanValue(a.getOrNull(i))
+            // Field-mapped first (exact), documented positional order as
+            // fallback: Domain, IpAddr, MacAddr, Port, IpType, DevType,
+            // DevStatus, PortType, Time, HostName, IPv4Enabled,
+            // IPv6Enabled, DeviceType.
+            val ip = f.pick("IpAddr", "IPAddress", "IPAddr", "Ip")
+                ?.let { Parsers.findIpv4(it) }
+                ?: a.firstNotNullOfOrNull { Parsers.findIpv4(it) }
+            val mac = f.pick("MacAddr", "MACAddress", "Mac")
+                ?.let { Parsers.findMac(it) }
+                ?: a.firstNotNullOfOrNull { Parsers.findMac(it) }
+            if (ip == null && mac == null) return@mapNotNull null
+            val port = f.pick("Port", "Interface", "AccessInterface") ?: arg(3)
+            val portType = f.pick("PortType", "AccessType", "LinkType") ?: arg(7)
+            val status = f.pick("DevStatus", "Status", "Active", "Online") ?: arg(6)
+            val hostName = f.pick("HostName", "DeviceName", "Name") ?: arg(9)
             ConnectedDevice(
-                hostName = arg(9),
-                ipAddress = arg(1)?.let { Parsers.findIpv4(it) } ?: arg(1),
-                macAddress = arg(2)?.let { Parsers.findMac(it) } ?: arg(2),
+                hostName = hostName?.takeUnless {
+                    it.equals(ip, true) || it.equals(mac, true)
+                },
+                ipAddress = ip,
+                macAddress = mac,
                 linkType = when {
                     port?.contains("SSID", true) == true ||
                         portType?.contains("WLAN", true) == true ||
-                        portType?.contains("WIFI", true) == true -> LinkType.WIFI
+                        portType?.contains("WIFI", true) == true ||
+                        port?.contains("WLAN", true) == true -> LinkType.WIFI
                     port?.contains("LAN", true) == true ||
                         port?.contains("ETH", true) == true ||
-                        portType?.contains("ETH", true) == true -> LinkType.LAN
+                        portType?.contains("ETH", true) == true ||
+                        portType?.contains("LAN", true) == true -> LinkType.LAN
                     else -> LinkType.UNKNOWN
                 },
-                online = arg(6)?.let {
+                online = status?.let {
                     when {
-                        it.contains("online", true) && !it.contains("offline", true) -> true
                         it.contains("offline", true) -> false
-                        it == "1" -> true
-                        it == "0" -> false
+                        it.contains("online", true) -> true
+                        it == "1" || it.equals("true", true) -> true
+                        it == "0" || it.equals("false", true) -> false
                         else -> null
                     }
                 },
-                connectedSeconds = Parsers.parseDurationSeconds(arg(8)),
+                connectedSeconds = Parsers.parseDurationSeconds(
+                    f.pick("Time", "OnlineTime", "Duration", "LeaseTime") ?: arg(8),
+                ),
                 ssid = port?.takeIf { it.contains("SSID", true) },
             )
         }
+        return devices.ifEmpty { null }
     }
 
     private fun fetchDeviceInfo(): PageResult<DeviceInfo> = fetchFirst(
         feature = "device information",
         candidates = candidates(
             "deviceinfo",
-            "/html/ssmp/deviceinfo/deviceinfo.asp",
             "/html/status/deviceinfo.asp",
+            "/html/ssmp/deviceinfo/deviceinfo.asp",
             "/html/bbsp/common/deviceinfo.asp",
             "/deviceinfo.asp",
             "/html/deviceinfo.asp",
@@ -1314,52 +1382,89 @@ class RouterClient(
     ) { body -> parseDeviceInfo(body) }
 
     private fun parseDeviceInfo(body: String): DeviceInfo? {
+        val records = Parsers.jsRecords(body).filter {
+            it.constructor.contains("DeviceInfo", true) ||
+                it.constructor.contains("ONTInfo", true) ||
+                it.constructor.contains("ONTUserService", true)
+        }
+        val merged = LinkedHashMap<String, String>()
+        records.forEach { record ->
+            record.fields.forEach { (k, v) -> merged.putIfAbsent(k, v) }
+        }
+        Parsers.propertyAssignments(body).values.forEach { props ->
+            props.forEach { (k, v) -> merged.putIfAbsent(k, v) }
+        }
         val labels = Parsers.labelValues(body)
-        val ontSn = Regex("""OntSN\s*=\s*['"]([^'"]+)['"]""").find(body)?.groupValues?.get(1)
+        val allArgs = records.flatMap { it.args }
+        val ontSn = Regex("""OntSN\s*=\s*['"]([^'"]+)['"]""")
+            .find(body)?.groupValues?.get(1)
+        fun pick(vararg names: String): String? = merged.pick(*names)
+        val model = pick(
+            "ModelName", "ProductClass", "ProductName", "DeviceType",
+            "Model", "OntModel", "EquipmentID",
+        ) ?: labels.find("product name", "device type", "model")
+            ?.let { Parsers.cleanValue(it) }
+            ?: allArgs.firstOrNull {
+                Parsers.cleanValue(it)?.let { v ->
+                    v.contains("HG", true) || v.contains("EchoLife", true)
+                } == true
+            }?.let { Parsers.cleanValue(it) }
+        val software = pick(
+            "SoftwareVersion", "FirmwareVersion", "MainSoftwareVersion",
+            "Version", "Software",
+        ) ?: labels.find("software version", "firmware")
+            ?.let { Parsers.cleanValue(it) }
+            ?: allArgs.firstOrNull {
+                it.contains("V1R", true) || it.contains("V2R", true) ||
+                    it.contains("V3R", true) || it.contains("V5R", true)
+            }?.let { Parsers.cleanValue(it) }
         val info = DeviceInfo(
-            productName = labels.find("product name", "device type", "model"),
-            description = labels.find("description"),
-            serialNumber = labels.find("serial number", "sn") ?: ontSn,
-            macAddress = labels.find("mac")?.let { Parsers.findMac(it) },
-            hardwareVersion = labels.find("hardware version"),
-            softwareVersion = labels.find("software version", "firmware"),
-            cpuUsagePercent = Parsers.parseInt(labels.find("cpu usage", "cpu")),
-            memoryUsagePercent = Parsers.parseInt(labels.find("memory usage", "memory")),
-            ontRegistrationStatus = labels.find("registration status", "ont status"),
+            productName = model,
+            description = pick("Description", "DeviceDescription")
+                ?: labels.find("description")?.let { Parsers.cleanValue(it) },
+            serialNumber = pick(
+                "SerialNumber", "SerialNo", "SN", "OntSN", "PONSerialNumber",
+            ) ?: labels.find("serial number")?.let { Parsers.cleanValue(it) }
+                ?: ontSn?.let { Parsers.cleanValue(it) },
+            macAddress = pick("MACAddress", "MacAddr", "Mac")
+                ?.let { Parsers.findMac(it) }
+                ?: labels.find("mac")?.let { Parsers.findMac(it) }
+                ?: allArgs.firstNotNullOfOrNull { Parsers.findMac(it) },
+            hardwareVersion = pick("HardwareVersion", "Hardware", "BoardVersion")
+                ?: labels.find("hardware version")?.let { Parsers.cleanValue(it) },
+            softwareVersion = software,
+            cpuUsagePercent = Parsers.parseInt(
+                pick("CPUUsage", "CpuUsage", "CPU") ?: labels.find("cpu usage", "cpu"),
+            )?.takeIf { it in 0..100 },
+            memoryUsagePercent = Parsers.parseInt(
+                pick("MemoryUsage", "MemUsage", "Memory")
+                    ?: labels.find("memory usage", "memory"),
+            )?.takeIf { it in 0..100 },
+            uptimeSeconds = Parsers.parseDurationSeconds(
+                pick("UpTime", "Uptime", "RunningTime", "DeviceUpTime")
+                    ?: labels.find("uptime", "running time"),
+            ),
+            ontRegistrationStatus = pick(
+                "RegistrationStatus", "OntStatus", "RegisterStatus", "Status",
+            )?.takeIf {
+                it.contains("regist", true) || it.contains("online", true) ||
+                    it.contains("offline", true) || it == "1" || it == "0"
+            } ?: labels.find("registration status", "ont status")
+                ?.let { Parsers.cleanValue(it) },
         )
         val anyValue = listOf(
             info.productName, info.serialNumber, info.macAddress,
             info.hardwareVersion, info.softwareVersion,
         ).any { it != null }
-        if (anyValue) return info
-        // Old-panel st-constructor fallback: shape-pick model/version.
-        val obj = Parsers.jsObjects(body).firstOrNull {
-            it.constructor.contains("device", true) ||
-                it.constructor.contains("ont", true)
-        } ?: return null
-        val model = obj.args.firstOrNull {
-            it.contains("HG", true) || it.contains("EchoLife", true)
-        }
-        val version = obj.args.firstOrNull {
-            it.contains("V1R", true) || it.contains("V2R", true) ||
-                it.contains("V3R", true)
-        }
-        val mac = obj.args.firstNotNullOfOrNull { Parsers.findMac(it) }
-        if (model == null && version == null && mac == null) return null
-        return DeviceInfo(
-            productName = model, description = null, serialNumber = ontSn,
-            macAddress = mac, hardwareVersion = null,
-            softwareVersion = version, cpuUsagePercent = null,
-            memoryUsagePercent = null, ontRegistrationStatus = null,
-        )
+        return if (anyValue) info else null
     }
 
     private fun fetchWan(): PageResult<List<WanConnection>> = fetchFirst(
         feature = "WAN information",
         candidates = candidates(
             "waninfo",
-            "/html/bbsp/waninfo/waninfo.asp",
             "/html/status/waninfo.asp",
+            "/html/bbsp/waninfo/waninfo.asp",
             "/html/bbsp/common/waninfo.asp",
             "/html/bbsp/wan/waninfo.asp",
             "/html/waninfo.asp",
@@ -1369,38 +1474,140 @@ class RouterClient(
     ) { body -> parseWan(body) }
 
     private fun parseWan(body: String): List<WanConnection>? {
-        val objects = Parsers.jsObjects(body).filter {
-            it.constructor.contains("Wan", ignoreCase = true)
+        val connections = mutableListOf<WanConnection>()
+        // 1) Property-assignment objects: CurrentWan.Status = 'Connected'
+        //    (the confirmed waninfo.asp shape; its table is document.write
+        //    templates referencing CurrentWan.*).
+        for ((objName, props) in Parsers.propertyAssignments(body)) {
+            val looksWan = objName.contains("Wan", true) ||
+                props.keys.any {
+                    Parsers.normalizeKey(it) in setOf(
+                        "status", "ipv4ipaddress", "ipaddress", "wanname",
+                        "servicetype", "connectionstatus",
+                    )
+                }
+            if (!looksWan) continue
+            wanFromFields(props)?.let { connections += it }
         }
-        if (objects.isNotEmpty()) {
-            val connections = objects.mapNotNull { obj -> wanFromArgs(obj.args) }
-            if (connections.isNotEmpty()) return connections
+        // 2) Constructor records with WAN-ish fields.
+        if (connections.isEmpty()) {
+            for (record in Parsers.jsRecords(body)) {
+                val fields = record.fields
+                val looksWan = record.constructor.contains("Wan", true) ||
+                    fields.keys.any {
+                        Parsers.normalizeKey(it).contains("wan") ||
+                            Parsers.normalizeKey(it) == "connectionstatus"
+                    }
+                if (!looksWan) continue
+                wanFromFields(fields)?.let { connections += it }
+                    ?: wanFromArgs(record.args)?.let { connections += it }
+            }
         }
-        // Fallback: single-connection label table (old red-menu panel).
+        if (connections.isNotEmpty()) {
+            return connections.distinctBy {
+                listOf(it.name, it.ipAddress, it.status).joinToString("|")
+            }
+        }
+        // 3) Visible label table (scripts already stripped by labelValues,
+        //    so document.write templates cannot leak in as values).
         val labels = Parsers.labelValues(body)
-        val ip = labels.find("ip address", "ip")?.let { Parsers.findIpv4(it) }
-        val status = labels.find("status", "connection status")
+        val ip = labels.find("ip address")?.let { Parsers.findIpv4(it) }
+        val status = labels.find("connection status", "status")
+            ?.let { Parsers.cleanValue(it) }
+            ?.takeIf {
+                it.contains("connect", true) || it.contains("up", true) ||
+                    it.contains("down", true)
+            }
         if (ip == null && status == null) return null
         return listOf(
             WanConnection(
-                name = labels.find("wan name", "connection name", "name"),
-                serviceType = labels.find("service type", "service"),
+                name = labels.find("wan name", "connection name")
+                    ?.let { Parsers.cleanValue(it) },
+                serviceType = labels.find("service type", "service")
+                    ?.let { Parsers.cleanValue(it) },
                 status = status,
                 ipAddress = ip,
-                subnetMask = labels.find("subnet mask", "mask")?.let { Parsers.findIpv4(it) },
+                subnetMask = labels.find("subnet mask", "mask")
+                    ?.let { Parsers.findIpv4(it) },
                 gateway = labels.find("gateway")?.let { Parsers.findIpv4(it) },
                 dnsServers = labels.find("dns")
-                    ?.let { Regex("""(\d{1,3}\.){3}\d{1,3}""").findAll(it).map { m -> m.value }.toList() }
+                    ?.let {
+                        Regex("""(\d{1,3}\.){3}\d{1,3}""").findAll(it)
+                            .map { m -> m.value }.toList()
+                    }
                     ?: emptyList(),
-                vlanId = labels.find("vlan"),
-                ipMode = labels.find("ip acquisition", "address mode", "mode"),
+                vlanId = labels.find("vlan")?.let { Parsers.cleanValue(it) },
+                ipMode = labels.find("ip acquisition", "address mode")
+                    ?.let { Parsers.cleanValue(it) },
             ),
         )
     }
 
-    /** Heuristic WAN mapping: field order varies by firmware, so match by shape. */
+    /** WAN mapping from a field map (record fields or CurrentWan props). */
+    private fun wanFromFields(fields: Map<String, String>): WanConnection? {
+        fun pick(vararg names: String): String? = fields.pick(*names)
+        val status = pick("Status", "ConnectionStatus", "WanStatus", "State")
+            ?.takeIf {
+                it.contains("connect", true) || it.equals("Up", true) ||
+                    it.equals("Down", true) || it.equals("Online", true) ||
+                    it.equals("Offline", true)
+            }
+        val ip = pick(
+            "IPv4IPAddress", "IPAddress", "IPAddr", "IPv4Address", "Address",
+        )?.let { Parsers.findIpv4(it) }
+        val name = pick("WanName", "Name", "ConnectionName", "ServiceName")
+            ?.takeUnless { Parsers.findIpv4(it) == it }
+        if (status == null && ip == null && name == null) return null
+        val dnsRaw = listOfNotNull(
+            pick("DNSServers", "DnsServers", "DNS", "PrimaryDNS", "DnsServer"),
+            pick("SecondaryDNS", "DnsServer2"),
+        ).joinToString(",")
+        val vlan = pick("VLANID", "VlanId", "VLAN", "VID")
+        val priority = pick("Priority", "VLANPriority", "PBit")
+        return WanConnection(
+            name = name,
+            serviceType = pick("ServiceType", "Service", "WanType")
+                ?: name?.let {
+                    when {
+                        it.contains("INTERNET", true) -> "INTERNET"
+                        it.contains("TR069", true) -> "TR069"
+                        it.contains("IPTV", true) -> "IPTV"
+                        it.contains("VOICE", true) -> "VOICE"
+                        else -> null
+                    }
+                },
+            status = status,
+            ipAddress = ip,
+            subnetMask = pick("SubnetMask", "Mask", "IPv4SubnetMask")
+                ?.let { Parsers.findIpv4(it) },
+            gateway = pick(
+                "DefaultGateway", "Gateway", "IPv4Gateway", "GatewayAddress",
+            )?.let { Parsers.findIpv4(it) },
+            dnsServers = Regex("""(\d{1,3}\.){3}\d{1,3}""").findAll(dnsRaw)
+                .map { it.value }.distinct().toList(),
+            vlanId = when {
+                vlan != null && priority != null -> "$vlan / $priority"
+                else -> vlan
+            },
+            ipMode = pick(
+                "AddressingType", "IPMode", "AddressMode", "ConnectionType",
+                "IPAcquisition", "Mode",
+            )?.takeUnless { Parsers.findIpv4(it) == it },
+            uptimeSeconds = Parsers.parseDurationSeconds(
+                pick("Uptime", "UpTime", "ConnectedTime", "Duration", "OnlineTime"),
+            ),
+            bytesSent = Parsers.parseLong(
+                pick("BytesSent", "TxBytes", "SentBytes", "TotalBytesSent"),
+            ),
+            bytesReceived = Parsers.parseLong(
+                pick("BytesReceived", "RxBytes", "ReceivedBytes", "TotalBytesReceived"),
+            ),
+        )
+    }
+
+    /** Heuristic WAN mapping: field order varies, so match by shape. */
     private fun wanFromArgs(args: List<String>): WanConnection? {
-        val clean = args.map { it.trim() }.filter { it.isNotEmpty() && it != "--" }
+        val clean = args.mapNotNull { Parsers.cleanValue(it) }
         if (clean.isEmpty()) return null
         val name = clean.firstOrNull {
             it.contains("INTERNET", true) || it.contains("_R_VID_", true) ||
@@ -1428,9 +1635,9 @@ class RouterClient(
             name = name,
             serviceType = service,
             status = status,
-            ipAddress = ips.getOrNull(0),
+            ipAddress = ips.firstOrNull { !it.startsWith("255.") },
             subnetMask = ips.firstOrNull { it.startsWith("255.") },
-            gateway = ips.getOrNull(1)?.takeUnless { it.startsWith("255.") },
+            gateway = ips.drop(1).firstOrNull { !it.startsWith("255.") },
             dnsServers = ips.drop(2).filterNot { it.startsWith("255.") },
             vlanId = clean.firstOrNull { it.matches(Regex("""\d{1,4}/\d""")) },
         )
@@ -1440,8 +1647,8 @@ class RouterClient(
         feature = "optical information",
         candidates = candidates(
             "optic",
-            "/html/ssmp/opticinfo/opticinfo.asp",
             "/html/status/opticinfo.asp",
+            "/html/ssmp/opticinfo/opticinfo.asp",
             "/html/bbsp/common/opticinfo.asp",
             "/html/ssmp/opticalinfo/opticalinfo.asp",
             "/html/opticinfo.asp",
@@ -1451,28 +1658,66 @@ class RouterClient(
     ) { body -> parseOptical(body) }
 
     private fun parseOptical(body: String): OpticalInfo? {
+        val merged = LinkedHashMap<String, String>()
+        Parsers.jsRecords(body)
+            .filter { it.constructor.contains("Optic", true) }
+            .forEach { record ->
+                record.fields.forEach { (k, v) -> merged.putIfAbsent(k, v) }
+            }
+        Parsers.propertyAssignments(body).values.forEach { props ->
+            props.forEach { (k, v) -> merged.putIfAbsent(k, v) }
+        }
         val labels = Parsers.labelValues(body)
+        fun dbm(raw: String?, range: ClosedFloatingPointRange<Double>): Double? =
+            Parsers.parseDouble(raw)?.takeIf { it in range }
+        val rx = dbm(
+            merged.pick("RxPower", "RXPower", "ReceivePower", "RxOpticalPower")
+                ?: labels.find("rx optical power", "receive optical", "rx power"),
+            -50.0..0.0,
+        )
+        val tx = dbm(
+            merged.pick("TxPower", "TXPower", "TransmitPower", "TxOpticalPower")
+                ?: labels.find("tx optical power", "transmit optical", "tx power"),
+            -20.0..15.0,
+        )
+        val voltageRaw = Parsers.parseDouble(
+            merged.pick("Voltage", "WorkingVoltage", "SupplyVoltage")
+                ?: labels.find("working voltage", "voltage"),
+        )
+        val biasRaw = Parsers.parseDouble(
+            merged.pick("BiasCurrent", "Bias", "TxBiasCurrent")
+                ?: labels.find("bias current", "bias"),
+        )
+        val tempRaw = Parsers.parseDouble(
+            merged.pick("Temperature", "WorkingTemperature", "Temp")
+                ?: labels.find("working temperature", "temperature"),
+        )
         val info = OpticalInfo(
-            txPowerDbm = Parsers.parseDouble(
-                labels.find("tx optical power", "transmit optical", "tx power"),
-            ),
-            rxPowerDbm = Parsers.parseDouble(
-                labels.find("rx optical power", "receive optical", "rx power"),
-            ),
-            voltageMv = Parsers.parseInt(labels.find("working voltage", "voltage")),
-            biasCurrentMa = Parsers.parseInt(labels.find("bias current", "bias")),
-            temperatureC = Parsers.parseInt(labels.find("working temperature", "temperature")),
-            sendingStatus = labels.find("sending status", "optical signal"),
+            txPowerDbm = tx,
+            rxPowerDbm = rx,
+            // Panel reports mV on some firmware, volts on others.
+            voltageMv = voltageRaw?.let {
+                if (it in 0.1..10.0) (it * 1000).toInt() else it.toInt()
+            }?.takeIf { it in 100..10000 },
+            biasCurrentMa = biasRaw?.toInt()?.takeIf { it in 0..200 },
+            temperatureC = tempRaw?.toInt()?.takeIf { it in -40..150 },
+            sendingStatus = merged.pick("SendingStatus", "OpticalStatus", "Status")
+                ?.takeIf {
+                    it.contains("normal", true) || it.contains("abnormal", true) ||
+                        it.contains("sending", true)
+                }
+                ?: labels.find("sending status", "optical signal")
+                    ?.let { Parsers.cleanValue(it) },
         )
         if (info.rxPowerDbm != null || info.txPowerDbm != null) return info
-        // Fallback: bare dBm values in JS constructors/labels.
-        val dbm = Regex("""(-?\d+(?:\.\d+)?)\s*dBm""", RegexOption.IGNORE_CASE)
+        // Fallback: bare dBm values anywhere on the page.
+        val dbmValues = Regex("""(-?\d+(?:\.\d+)?)\s*dBm""", RegexOption.IGNORE_CASE)
             .findAll(body).mapNotNull { it.groupValues[1].toDoubleOrNull() }
             .toList()
-        if (dbm.isEmpty()) return null
+        if (dbmValues.isEmpty()) return null
         return OpticalInfo(
-            txPowerDbm = dbm.firstOrNull { it in -10.0..10.0 },
-            rxPowerDbm = dbm.firstOrNull { it in -40.0..-5.0 },
+            txPowerDbm = dbmValues.firstOrNull { it in -10.0..10.0 },
+            rxPowerDbm = dbmValues.firstOrNull { it in -40.0..-5.0 },
             voltageMv = null, biasCurrentMa = null,
             temperatureC = null, sendingStatus = null,
         )

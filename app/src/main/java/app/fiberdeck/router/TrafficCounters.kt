@@ -71,8 +71,8 @@ object TrafficCounters {
      * on the single panel session.
      */
     val staticCandidates = listOf(
-        "/html/bbsp/waninfo/waninfo.asp",
         "/html/status/waninfo.asp",
+        "/html/bbsp/waninfo/waninfo.asp",
         "/html/bbsp/common/waninfo.asp",
         "/html/bbsp/wan/waninfo.asp",
         "/html/bbsp/common/GetWanInfoStats.asp",

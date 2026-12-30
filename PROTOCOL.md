@@ -669,3 +669,22 @@ logs in as telecomadmin but feature-detects anyway.
   literals and masked the cookie expression as a 72-char string;
   literals are now tokenized and judged individually.
   Login unconfirmed until v1.1.0 retest.
+
+- v1.2.0 (2026-12-30): LOGIN CONFIRMED on device with v1.1.0
+  cookie-tid (dashboard opened, Devices online = 2 real).
+  Authenticated probes confirmed the status pages:
+  /html/status/deviceinfo.asp (10345B; ONTUserService, ONTInfo,
+  stDeviceInfo), /html/status/waninfo.asp (38064B, "WAN
+  Information"; PONPackageInfo, dhcpmainst, stLanHostInfo; table is
+  document.write templates over CurrentWan.* — Status, IPv4IPAddress,
+  ChangeLanguageWanStatus), /html/status/opticinfo.asp (7771B,
+  "Optic information"; stOpticInfo), /html/status/userdevinfo.asp
+  (12303B, "User Device Information"; USERDevice). /index.asp is a
+  2242B frameset (title HUAWEI); only /refresh.asp had been
+  harvested, so discovery now walks frame srcs recursively.
+  Parsers: generic st-constructor definition->field mapping,
+  CurrentWan property assignments/object literals, script-stripped
+  label tables, displayability validation (raw JS fragments never
+  shown), dBm/IP range validation. Diagnostics carry constructor
+  definitions + redacted arg/property shapes + menu walk.
+  Dashboard values unconfirmed until v1.2.0 retest.

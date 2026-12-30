@@ -17,28 +17,225 @@ object Parsers {
 
     data class JsObject(val constructor: String, val args: List<String>)
 
-    private val constructorRegex =
-        Regex("""new\s+([A-Za-z_$][\w$]*)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)""")
+    /** A constructor call mapped through its `function stX(...)` definition. */
+    data class JsRecord(
+        val constructor: String,
+        val args: List<String>,
+        val fields: Map<String, String>,
+    )
+
+    private val constructorCallRegex =
+        Regex("""\bnew\s+([A-Za-z_$][\w$]*)\s*\(""")
+
+    /** Balanced `(...)` body starting at [openIndex] (the '('), quote-aware. */
+    fun balancedBody(text: String, openIndex: Int): String? =
+        balancedBody(text, openIndex, '(', ')')
+
+    fun balancedBody(text: String, openIndex: Int, open: Char, close: Char): String? {
+        if (openIndex !in text.indices || text[openIndex] != open) return null
+        var depth = 0
+        var quote: Char? = null
+        var i = openIndex
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                quote != null -> when {
+                    c == '\\' -> i++
+                    c == quote -> quote = null
+                }
+                c == '"' || c == '\'' -> quote = c
+                c == open -> depth++
+                c == close -> {
+                    depth--
+                    if (depth == 0) return text.substring(openIndex + 1, i)
+                }
+            }
+            i++
+        }
+        return null
+    }
 
     /**
-     * All `new Name("a","b",...)` objects in the page, in order. Panel data
-     * nests objects inside `new Array(new USERDevice(...), null)`, so each
-     * match's argument text is scanned recursively for nested constructors.
+     * All `new Name("a","b",...)` objects in the page, in order, with
+     * balanced-paren argument extraction (nested calls and quoted parens
+     * survive). `new Array(...)` wrappers are skipped but their nested
+     * data constructors are still found by the linear scan.
      */
     fun jsObjects(html: String): List<JsObject> {
         val result = mutableListOf<JsObject>()
-        fun scan(text: String) {
-            for (match in constructorRegex.findAll(text)) {
-                val name = match.groupValues[1]
-                val argText = match.groupValues[2]
-                if (name != "Array" && name != "Object" && name != "Date") {
-                    result.add(JsObject(name, splitArgs(argText)))
+        for (match in constructorCallRegex.findAll(html)) {
+            val name = match.groupValues[1]
+            if (name == "Array" || name == "Object" || name == "Date") continue
+            val open = match.range.last
+            val argText = balancedBody(html, open) ?: continue
+            result.add(JsObject(name, splitArgs(argText)))
+        }
+        return result
+    }
+
+    /**
+     * Constructor definitions: `function stX(a,b,c){ this.A=a; this.B=c; }`
+     * -> "stX" to field names in argument order (index = argument index,
+     * "" when that argument is not stored on `this`). Old-panel pages carry
+     * these definitions inline, which is what makes field mapping exact
+     * instead of positional guessing.
+     */
+    fun constructorDefinitions(html: String): Map<String, List<String>> {
+        val result = LinkedHashMap<String, List<String>>()
+        val defRegex = Regex("""function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{""")
+        for (match in defRegex.findAll(html)) {
+            val name = match.groupValues[1]
+            val params = match.groupValues[2].split(',').map { it.trim() }
+                .filter { it.isNotEmpty() }
+            val body = balancedBody(html, match.range.last, '{', '}') ?: continue
+            val fields = MutableList(params.size) { "" }
+            var anyThis = false
+            Regex("""this\.([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)""")
+                .findAll(body).forEach { assign ->
+                    val index = params.indexOf(assign.groupValues[2])
+                    if (index >= 0) {
+                        fields[index] = assign.groupValues[1]
+                        anyThis = true
+                    }
                 }
-                if (argText.contains("new ")) scan(argText)
+            if (anyThis) result.putIfAbsent(name, fields)
+        }
+        return result
+    }
+
+    /** Constructor calls with fields mapped via [constructorDefinitions]. */
+    fun jsRecords(html: String): List<JsRecord> {
+        val definitions = constructorDefinitions(html)
+        return jsObjects(html).map { obj ->
+            val fieldNames = definitions[obj.constructor].orEmpty()
+            val fields = LinkedHashMap<String, String>()
+            obj.args.forEachIndexed { index, value ->
+                val field = fieldNames.getOrNull(index)
+                if (!field.isNullOrEmpty()) fields.putIfAbsent(field, value)
+            }
+            JsRecord(obj.constructor, obj.args, fields)
+        }
+    }
+
+    fun normalizeKey(key: String): String =
+        key.lowercase().filter { it.isLetterOrDigit() }
+
+    /**
+     * Field lookup by normalized name: exact match first, then a field
+     * whose normalized name contains the wanted name. Values pass
+     * [cleanValue], so raw JS template fragments never surface.
+     */
+    fun Map<String, String>.pick(vararg names: String): String? {
+        for (name in names) {
+            val wanted = normalizeKey(name)
+            entries.firstOrNull { normalizeKey(it.key) == wanted }
+                ?.let { cleanValue(it.value)?.let { v -> return v } }
+        }
+        for (name in names) {
+            val wanted = normalizeKey(name)
+            if (wanted.length < 3) continue
+            entries.firstOrNull { normalizeKey(it.key).contains(wanted) }
+                ?.let { cleanValue(it.value)?.let { v -> return v } }
+        }
+        return null
+    }
+
+    /**
+     * A value safe to show a user, or null. Rejects the JS template
+     * fragments old panels embed in document.write tables
+     * (`'+CurrentWan.Status+'`, `'+ChangeLanguageWanStatus(...)+'`),
+     * code punctuation, and empty placeholders.
+     */
+    fun cleanValue(raw: String?): String? {
+        val value = raw?.trim()?.trim('\'', '"')?.trim() ?: return null
+        if (value.isEmpty() || value == "--" || value == "-" ||
+            value.equals("null", true) || value.equals("undefined", true) ||
+            value.equals("NaN", true)
+        ) {
+            return null
+        }
+        val codeMarkers = listOf(
+            "'+", "+'", "\"+", "+\"", "CurrentWan", "ChangeLanguage",
+            "document.", "window.", "function", "getElementById",
+            "innerHTML", "this.", "var ", "return ",
+        )
+        if (codeMarkers.any { value.contains(it) }) return null
+        if (value.any { it == '<' || it == '>' || it == '{' || it == '}' || it == ';' }) {
+            return null
+        }
+        if (value.contains('(') && value.contains(')')) return null
+        return value
+    }
+
+    fun isDisplayable(raw: String?): Boolean = cleanValue(raw) != null
+
+    /**
+     * Object property data: `CurrentWan.Status = 'Connected';` assignments
+     * and `var CurrentWan = {Status: 'Connected', ...}` literals, grouped
+     * by object name. This is how waninfo.asp carries WAN state.
+     */
+    fun propertyAssignments(html: String): Map<String, Map<String, String>> {
+        val result = LinkedHashMap<String, LinkedHashMap<String, String>>()
+        fun put(obj: String, prop: String, value: String) {
+            result.getOrPut(obj) { LinkedHashMap() }.putIfAbsent(prop, value)
+        }
+        Regex(
+            """\b([A-Za-z_$][\w$]*)(?:\[\d+\])?\.([A-Za-z_$][\w$]*)\s*=\s*'([^']*)'""",
+        ).findAll(html).forEach { put(it.groupValues[1], it.groupValues[2], it.groupValues[3]) }
+        Regex(
+            """\b([A-Za-z_$][\w$]*)(?:\[\d+\])?\.([A-Za-z_$][\w$]*)\s*=\s*"([^"]*)"""",
+        ).findAll(html).forEach { put(it.groupValues[1], it.groupValues[2], it.groupValues[3]) }
+        Regex(
+            """\b([A-Za-z_$][\w$]*)(?:\[\d+\])?\.([A-Za-z_$][\w$]*)\s*=\s*(-?\d+(?:\.\d+)?)\s*;""",
+        ).findAll(html).forEach { put(it.groupValues[1], it.groupValues[2], it.groupValues[3]) }
+        // Object literals: var Name = { Key: 'v', Key2: 3 };
+        val literalRegex = Regex("""\b(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*\{""")
+        for (match in literalRegex.findAll(html)) {
+            val body = balancedBody(html, match.range.last, '{', '}') ?: continue
+            if (!body.contains(':')) continue
+            for (pair in splitTopLevel(body)) {
+                val key = pair.substringBefore(':').trim().trim('\'', '"')
+                val rawValue = pair.substringAfter(':', "").trim()
+                if (key.isEmpty() || !key.all { it.isLetterOrDigit() || it == '_' || it == '$' }) {
+                    continue
+                }
+                val value = rawValue.trim('\'', '"')
+                if (value != rawValue || rawValue.matches(Regex("""-?\d+(\.\d+)?"""))) {
+                    put(match.groupValues[1], key, value)
+                }
             }
         }
-        scan(html)
         return result
+    }
+
+    /** Splits on top-level commas, respecting quotes and nesting. */
+    fun splitTopLevel(raw: String): List<String> {
+        val parts = mutableListOf<String>()
+        val current = StringBuilder()
+        var quote: Char? = null
+        var depth = 0
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            when {
+                quote != null -> {
+                    current.append(c)
+                    if (c == '\\' && i + 1 < raw.length) {
+                        current.append(raw[i + 1]); i++
+                    } else if (c == quote) quote = null
+                }
+                c == '"' || c == '\'' -> { quote = c; current.append(c) }
+                c == '(' || c == '{' || c == '[' -> { depth++; current.append(c) }
+                c == ')' || c == '}' || c == ']' -> { depth--; current.append(c) }
+                c == ',' && depth == 0 -> {
+                    parts.add(current.toString()); current.clear()
+                }
+                else -> current.append(c)
+            }
+            i++
+        }
+        if (current.isNotBlank()) parts.add(current.toString())
+        return parts.map { it.trim() }.filter { it.isNotEmpty() }
     }
 
     fun jsObjects(html: String, constructorContains: String): List<JsObject> =
@@ -110,8 +307,12 @@ object Parsers {
      * the next cell holds its value.
      */
     fun labelValues(html: String): Map<String, String> {
+        // Script/style first: old panels build tables inside
+        // document.write('...<td>'+CurrentWan.Status+'</td>...'), and
+        // those template cells are code, not values.
+        val visible = html.replace(scriptRegex, " ").replace(styleRegex, " ")
         val cells = Regex("""(?is)<td[^>]*>(.*?)</td>""")
-            .findAll(html)
+            .findAll(visible)
             .map { stripTags(it.groupValues[1]) }
             .filter { it.isNotEmpty() }
             .toList()
@@ -120,7 +321,8 @@ object Parsers {
         while (i < cells.size - 1) {
             val label = cells[i].trimEnd(':').trim()
             val value = cells[i + 1].trim()
-            if (label.length in 2..60 && value.isNotEmpty() &&
+            if (label.length in 2..60 && cleanValue(value) != null &&
+                cleanValue(label) != null &&
                 label.any { it.isLetter() } && !label.contains("  ")
             ) {
                 result.putIfAbsent(label.lowercase(), value)
@@ -184,5 +386,117 @@ object Parsers {
             matched = true
         }
         return if (matched) total else null
+    }
+
+    // ---- menu / frameset discovery ---------------------------------------
+
+    /** Resolves a panel-relative reference against the linking page. */
+    fun resolvePath(raw: String, basePath: String): String? {
+        val clean = raw.substringBefore('?').substringBefore('#').trim()
+        if (clean.isEmpty() || clean.startsWith("javascript:", true) ||
+            clean.startsWith("mailto:", true) || clean == "#"
+        ) {
+            return null
+        }
+        val normalized = when {
+            clean.startsWith("http://") || clean.startsWith("https://") ->
+                "/" + clean.substringAfter("://").substringAfter('/', "")
+            clean.startsWith("/") -> clean
+            clean.startsWith("../") || clean.startsWith("./") -> {
+                var dir = basePath.substringBeforeLast('/', "")
+                var rest = clean
+                while (rest.startsWith("../") || rest.startsWith("./")) {
+                    if (rest.startsWith("../")) dir = dir.substringBeforeLast('/', "")
+                    rest = rest.substring(3)
+                }
+                if (dir.isEmpty()) "/$rest" else "$dir/$rest"
+            }
+            clean.startsWith("html/") -> "/$clean"
+            else -> {
+                val dir = basePath.substringBeforeLast('/', "")
+                if (dir.isEmpty()) "/$clean" else "$dir/$clean"
+            }
+        }
+        return normalized.takeIf { it.length > 5 && it.contains('.') }
+    }
+
+    /** Every quoted `.asp` path in the page (menu arrays, onclick, href). */
+    fun harvestAspPaths(html: String, basePath: String): List<String> =
+        Regex("""["']([^"'\s]+\.asp[^"']*)["']""", RegexOption.IGNORE_CASE)
+            .findAll(html)
+            .mapNotNull { resolvePath(it.groupValues[1], basePath) }
+            .distinct()
+            .toList()
+
+    /** Frame/iframe srcs — the old panel's index.asp is a frameset. */
+    fun frameSources(html: String, basePath: String): List<String> =
+        Regex(
+            """(?is)<(?:frame|iframe)[^>]*\bsrc\s*=\s*["']([^"']+)["']""",
+        ).findAll(html)
+            .mapNotNull { resolvePath(it.groupValues[1], basePath) }
+            .distinct()
+            .toList()
+
+    // ---- redacted diagnostics shapes --------------------------------------
+
+    private val safeEnums = setOf(
+        "connected", "disconnected", "connecting", "online", "offline",
+        "internet", "tr069", "iptv", "voice", "management", "wlan",
+        "wifi", "lan", "ethernet", "dhcp", "static", "pppoe", "ipoe",
+        "yes", "no", "true", "false", "enable", "disable", "enabled",
+        "disabled", "ipv4", "ipv6", "up", "down", "ok", "normal",
+        "registered", "unregistered", "english", "chinese",
+    )
+
+    /**
+     * Shape of one argument for diagnostics: type/length only, values
+     * redacted except a small safe-enum list. Never leaks serials, MACs,
+     * IPs, SSIDs, host names or credentials.
+     */
+    fun argShape(value: String): String {
+        val v = value.trim()
+        return when {
+            v.isEmpty() -> "empty"
+            v.equals("null", true) -> "null"
+            findMac(v) != null && v.length <= 20 -> "mac"
+            findIpv4(v) == v -> "ipv4"
+            v.matches(Regex("""-?\d+""")) -> "int(${v.length})"
+            v.matches(Regex("""-?\d+\.\d+""")) -> "num(${v.length})"
+            v.lowercase() in safeEnums -> "enum:$v"
+            v.matches(Regex("""(?i)ssid\d*""")) -> "enum:$v"
+            v.contains("INTERNET", true) || v.contains("TR069", true) ->
+                "wanname(${v.length})"
+            else -> "str(${v.length})"
+        }
+    }
+
+    /**
+     * Decisive redacted shape of a feature page: constructor definitions
+     * (field names in argument order), first call's argument shapes per
+     * constructor, and object-property assignment shapes.
+     */
+    fun pageShapeLines(html: String, maxLines: Int = 14): List<String> {
+        val lines = mutableListOf<String>()
+        val definitions = constructorDefinitions(html)
+        for ((name, fields) in definitions.entries.take(6)) {
+            lines += "def $name(${fields.joinToString(",") { it.ifEmpty { "_" } }})"
+        }
+        val seen = mutableSetOf<String>()
+        for (obj in jsObjects(html)) {
+            if (!seen.add(obj.constructor)) continue
+            lines += "call ${obj.constructor}(" +
+                obj.args.joinToString(",") { argShape(it) } + ")"
+            if (lines.size >= maxLines) break
+        }
+        if (lines.size < maxLines) {
+            for ((obj, props) in propertyAssignments(html).entries.take(4)) {
+                if (props.isEmpty()) continue
+                lines += "props $obj{" + props.entries.take(16).joinToString(",") {
+                    "${it.key}:${argShape(it.value)}"
+                } + "}"
+                if (lines.size >= maxLines) break
+            }
+        }
+        return lines.take(maxLines)
     }
 }

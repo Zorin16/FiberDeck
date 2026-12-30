@@ -4,6 +4,37 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.2.0] — 2026-12-30
+
+Login confirmed on device with v1.1.0 (dashboard opened, 2 devices
+online). v1.2.0 fixes every dashboard parser in one release. The
+panel builds its tables with document.write JS templates, and the
+old label parser was surfacing those raw fragments
+(`'+ChangeLanguageWanStatus(CurrentWan.Status)+'`) as values and
+reporting "Internet is down". Now: a generic st-constructor parser
+reads `function stX(a,b){this.A=a}` definitions and maps call
+arguments to exact field names (stDeviceInfo/ONTInfo model, serial,
+hardware/software; stOpticInfo Rx/Tx dBm, voltage, bias,
+temperature with range validation; USERDevice name/IP/MAC/link/
+status/duration); WAN state comes from CurrentWan property
+assignments and object literals (status, IPv4, gateway, DNS, mask,
+VLAN/priority, address mode, uptime, byte counters) so internet
+status is real; label tables strip scripts first and every value
+passes a displayability check that rejects JS template fragments —
+raw code can never reach the UI. Confirmed status paths
+(/html/status/deviceinfo.asp, waninfo.asp, opticinfo.asp,
+userdevinfo.asp) are tried first. Menu discovery now walks the
+/index.asp frameset recursively (frame srcs, depth 3, bounded),
+harvests all .asp links, identifies feature pages (Wi-Fi, DHCP,
+MAC/IP filter, reboot, password, traffic) by path, and caches the
+map for the session; all tabs use discovered pages before static
+guesses. Full diagnostics now include, per loaded page, constructor
+definitions, redacted argument shapes (type/length, safe enums
+only) and property shapes, plus the menu walk — one paste is
+decisive for any remaining feature. No fake values; unparsed
+features keep honest unavailable reasons. Features unconfirmed
+until retest.
+
 ## [1.1.0] — 2026-12-30
 
 Breakthrough: the v1.0.9 redacted SubmitForm skeleton revealed the
