@@ -4,6 +4,28 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [2.0.0] — 2026-12-30
+
+Session verification fix, from v1.9.0 live log evidence (Login OK,
+Dashboard FAIL all values false, counter-probe wlaninfo/ethinfo/
+waninfo all HTTP 404/47 bytes, ping fine). Root cause: login
+success was judged from the index frameset, which this firmware
+serves unauthenticated — a rejected/dead session looked like a
+successful login and every confirmed status page then answered
+the 47-byte unauthenticated 404. Audit vs v1.3.0: RouterHttp
+(cookie jar, headers, pacing) unchanged; the false-positive
+success check was the regression surface. Fixes: (1) login now
+verifies on a real status page (deviceinfo/waninfo/userdevinfo
+markers) with exactly one silent re-login on failure, then fails
+honestly as bad credentials instead of an empty dashboard;
+(2) 404/47 on a confirmed page is session expiry (47 on guessed
+paths stays "not present"); (3) empty snapshot triggers one
+re-login + reload before FAIL; (4) report now carries a redacted
+panel request log (path/status/bytes/cookie names only), cookie
+names, and session transitions. Tests: verify-relogin success,
+persistent 404/47 honest failure, single attempt when verified,
+cookie persistence + names-only logging.
+
 ## [1.9.0] — 2026-12-30
 
 Live counters + honest health, from v1.8.0 device log evidence

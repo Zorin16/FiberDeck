@@ -828,3 +828,14 @@ the counter probe completes, then ~30 s, and on stop) carry ping
 avg ms, measured loss %, and gateway avg ms. The wlaninfo
 status page is never a WLAN config page; a cached page that no
 longer identifies itself is evicted and candidates are retried.
+
+
+## v2.0.0 session verification (2026-12-30 log evidence)
+
+- `/index.asp` frameset is served unauthenticated; never judge
+  login success from it alone.
+- Confirmed status pages (`/html/status/deviceinfo.asp` etc.)
+  answer HTTP 404 with a 47-byte body when unauthenticated;
+  53-byte 404 = dead session; 47 on unconfirmed paths = missing.
+- Login verifies markers on deviceinfo/waninfo/userdevinfo,
+  one silent re-login maximum, then honest failure.

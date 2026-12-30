@@ -69,6 +69,10 @@ interface PanelTransport {
     ): HttpResponse
 
     fun cookieHeader(): String?
+    /** Cookie NAMES only (diagnostics; values never leave the jar). */
+    fun cookieNames(): List<String> =
+        cookieHeader()?.split(';')?.map { it.substringBefore('=').trim() }
+            ?.filter { it.isNotEmpty() } ?: emptyList()
     fun setCookie(name: String, value: String)
     fun clearCookies()
     fun close()
@@ -102,6 +106,8 @@ class RouterHttp(
 
     override fun cookieHeader(): String? =
         cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }.takeIf { it.isNotEmpty() }
+
+    override fun cookieNames(): List<String> = cookies.keys.toList()
 
     override fun setCookie(name: String, value: String) {
         cookies[name] = value

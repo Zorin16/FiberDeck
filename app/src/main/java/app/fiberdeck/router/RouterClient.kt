@@ -40,6 +40,23 @@ class RouterClient(
         private set
     private var lastRequestAtMs: Long = 0
 
+    /** Redacted panel request log: method, path, status, bytes, cookie names. */
+    internal val requestLog = mutableListOf<String>()
+    /** Session state transitions (login/verify/expire/re-login), redacted. */
+    internal val sessionLog = mutableListOf<String>()
+
+    internal fun recordRequest(method: String, path: String, code: Int?, bytes: Int?) {
+        requestLog += "$method ${LoginDiagnostics.cleanPath(path)} -> " +
+            "HTTP ${code ?: "none"}, ${bytes ?: 0} bytes, " +
+            "cookies=[${http.cookieNames().joinToString(",")}]"
+        while (requestLog.size > 120) requestLog.removeAt(0)
+    }
+
+    private fun recordSession(event: String) {
+        sessionLog += event
+        while (sessionLog.size > 40) sessionLog.removeAt(0)
+    }
+
     /** Feature name -> confirmed/cached page path (never evicted). */
     internal val identifiedPages = mutableMapOf<String, String>()
 
@@ -128,7 +145,68 @@ class RouterClient(
         throw e
     }
 
+    /**
+     * One login attempt + real-page verification; exactly one silent
+     * re-login if verification fails (v1.9.0 log: login "OK" yet every
+     * confirmed status page answered 404/47 bytes — the index frameset
+     * is served unauthenticated, so it proves nothing). A session that
+     * cannot read deviceinfo/waninfo/userdevinfo is reported as a
+     * failed login, never as an empty dashboard.
+     */
     internal fun loginLocked() {
+        loginAttemptLocked()
+        if (verifySessionLocked()) return
+        recordSession("verify failed after login; one silent re-login")
+        loginAttemptLocked()
+        if (verifySessionLocked()) return
+        recordSession("verify failed after re-login; login rejected")
+        loggedIn = false
+        val e = RouterException.BadCredentials(
+            "session not verified on status pages",
+        )
+        e.diagnostics = lastLoginDiagnostics
+        throw e
+    }
+
+    private fun verifySessionLocked(): Boolean {
+        val checks = listOf(
+            "/html/status/deviceinfo.asp" to
+                listOf("stDeviceInfo", "ONTInfo"),
+            "/html/status/waninfo.asp" to
+                listOf("PONPackageInfo", "WanPPP", "dhcpmainst"),
+            "/html/status/userdevinfo.asp" to listOf("USERDevice"),
+        )
+        for ((path, markers) in checks) {
+            val response = try {
+                fetch(path)
+            } catch (_: RouterException.SessionExpired) {
+                recordSession("verify $path -> session expired shape")
+                return false
+            } catch (_: RouterException) {
+                continue
+            }
+            if (response.code in 200..299 &&
+                markers.any { response.body.contains(it) }
+            ) {
+                recordSession("verify $path -> OK")
+                return true
+            }
+            if (response.code == 404 &&
+                response.bodyBytes.size in listOf(47, 53)
+            ) {
+                recordSession(
+                    "verify $path -> 404/${response.bodyBytes.size} unauthenticated shape",
+                )
+                return false
+            }
+        }
+        // Inconclusive (other firmware layout): do not burn a second
+        // credential attempt on a guess.
+        recordSession("verify inconclusive; accepting login")
+        return true
+    }
+
+    private fun loginAttemptLocked() {
         val diag = LoginDiagnostics()
         // Fresh connection so token + login share one socket.
         http.close()
@@ -405,6 +483,7 @@ class RouterClient(
         method: String,
         path: String,
     ) {
+        recordRequest(method, path, response.code, response.bodyBytes.size)
         diag.submit(
             method, path, response.code, response.bodyBytes.size,
             LoginDiagnostics.responseShape(
@@ -925,16 +1004,23 @@ class RouterClient(
         val response = try {
             http.request("GET", path, headers = panelHeaders("/index.asp"))
         } catch (e: IOException) {
+            recordRequest("GET", path, null, null)
             throw RouterException.Unreachable(host, e)
         } finally {
             lastRequestAtMs = System.currentTimeMillis()
         }
-        // Session expiry shapes: bounced to login page, or the
-        // 53-byte 404 this firmware returns for every path once the
-        // session is dead (genuine missing pages answer 47 bytes).
+        recordRequest("GET", path, response.code, response.bodyBytes.size)
+        // Session expiry shapes: bounced to login page; the 53-byte
+        // 404 once the session is dead; and (v1.9.0 log) a 47-byte
+        // 404 on a CONFIRMED page — those pages exist on this
+        // firmware, so 47 there means unauthenticated, not missing.
+        // 47 on an unconfirmed/guessed path stays "not present".
         if (looksLikeLoginPage(response.body) ||
-            (response.code == 404 && response.bodyBytes.size == 53)
+            (response.code == 404 && response.bodyBytes.size == 53) ||
+            (response.code == 404 && response.bodyBytes.size == 47 &&
+                path in CONFIRMED_PAGES.values)
         ) {
+            recordSession("expired at $path HTTP ${response.code}/${response.bodyBytes.size}")
             loggedIn = false
             throw RouterException.SessionExpired()
         }
@@ -991,7 +1077,16 @@ class RouterClient(
         withContext(Dispatchers.IO) {
             if (!loggedIn) loginLocked()
             try {
-                snapshotLocked()
+                val snap = snapshotLocked()
+                if (snap.isEmpty()) {
+                    // Empty snapshot = dead session in disguise:
+                    // one re-login + reload before reporting FAIL.
+                    recordSession("empty snapshot; one re-login + reload")
+                    loginLocked()
+                    snapshotLocked()
+                } else {
+                    snap
+                }
             } catch (_: RouterException.SessionExpired) {
                 // Panel idle timeout (~5 min on newer firmware): one re-login.
                 loginLocked()
@@ -1185,6 +1280,16 @@ class RouterClient(
             "session: loggedIn=$loggedIn, panel requests=$panelRequestCount, " +
                 "cached pages=${identifiedPages.size}",
         )
+        appendLine(
+            "cookie names: " +
+                http.cookieNames().joinToString(", ").ifEmpty { "none" },
+        )
+        appendLine("--- session transitions ---")
+        if (sessionLog.isEmpty()) appendLine("none yet")
+        else sessionLog.forEach { appendLine(it) }
+        appendLine("--- panel requests (path/status/bytes/cookie names) ---")
+        if (requestLog.isEmpty()) appendLine("none yet")
+        else requestLog.forEach { appendLine(it) }
         appendLine(lastLoginDiagnostics ?: "FiberDeck login diagnostics: none yet")
         appendLine("--- feature page probes ---")
         if (probeLog.isEmpty()) {
@@ -1350,6 +1455,10 @@ class RouterClient(
             return null
         }
     }
+
+    private fun RouterSnapshot.isEmpty(): Boolean =
+        deviceInfo !is PageResult.Ok && wan !is PageResult.Ok &&
+            optical !is PageResult.Ok && devices !is PageResult.Ok
 
     private fun snapshotLocked(): RouterSnapshot {
         if (discoveredPages.isEmpty()) discoveredPages = discoverPages()
