@@ -27,8 +27,10 @@ class RouterClient(
     val host: String,
     private val username: String,
     private val password: String,
+    private val http: PanelTransport = RouterHttp(host),
+    private val loginPacingMs: Long = 700,
+    private val retryDelayMs: Long = 800,
 ) {
-    private val http = RouterHttp(host)
     private val mutex = Mutex()
 
     @Volatile
@@ -72,46 +74,37 @@ class RouterClient(
         withContext(Dispatchers.IO) { loginLocked() }
     }
 
-    private fun loginLocked() {
+    internal fun loginLocked() {
         // Fresh connection so token + login share one socket.
         http.close()
         http.clearCookies()
         loggedIn = false
-        try {
-            // Replicate the browser sequence, which v1.0.0 skipped: load
-            // the login page first (unauthenticated), read how its own JS
-            // transforms the password, then fetch the one-time token and
-            // submit exactly once with that scheme. The plain HG8245
-            // rejected the bare token+POST flow even with correct
-            // credentials that work in the browser.
-            val (scheme, loginPagePath) = detectLoginScheme()
-            val tokenResponse = http.request(
-                method = "POST",
-                path = scheme.tokenPath,
-                headers = panelHeaders(refererPath = loginPagePath) + mapOf(
-                    "Content-Type" to "application/x-www-form-urlencoded",
-                    "X-Requested-With" to "XMLHttpRequest",
-                ),
-                body = ByteArray(0),
-                retryOnStaleConnection = false,
-            )
-            val token = tokenResponse.body
-                .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-                .trim()
-            if (token.isEmpty() || token.contains('<')) {
-                throw RouterException.NotARouterPanel(host)
-            }
-            // Captured browser logins carry the pre-login cookie only on
-            // the login POST, not on the token fetch.
-            if (scheme.preLoginCookie &&
-                http.cookieHeader()?.contains("sid=") != true
-            ) {
-                http.setCookie("Cookie", scheme.preLoginCookieValue())
-            }
-            // Old panels need a beat between token issue and submit;
-            // scripts that rush this get silently rejected.
-            Thread.sleep(700)
-            val response = http.request(
+        // Stage 1 (non-fatal): load the login page like a browser does
+        // and detect the password scheme. On the plain HG8245 this
+        // fetch itself can hang/reset (old single-threaded server), so
+        // every pre-login request is sequential, Connection: close,
+        // short-timeout, and failure simply falls back to the
+        // documented defaults — the one credential attempt still runs.
+        val (scheme, loginPagePath) = detectLoginScheme()
+        // Detection used throwaway connections; token + login get a
+        // fresh socket of their own (token may be connection-bound).
+        http.close()
+        // Stage 2: one-time token. Non-credential, so one retry after a
+        // short delay on a fresh connection is safe.
+        val token = fetchLoginToken(scheme, loginPagePath)
+        // Captured browser logins carry the pre-login cookie only on
+        // the login POST, not on the token fetch.
+        if (scheme.preLoginCookie &&
+            http.cookieHeader()?.contains("sid=") != true
+        ) {
+            http.setCookie("Cookie", scheme.preLoginCookieValue())
+        }
+        // Old panels need a beat between token issue and submit;
+        // scripts that rush this get silently rejected.
+        if (loginPacingMs > 0) Thread.sleep(loginPacingMs)
+        // Stage 3: exactly ONE credential attempt, never retried.
+        val response = try {
+            http.request(
                 method = "POST",
                 path = scheme.loginPath,
                 headers = panelHeaders(refererPath = loginPagePath) +
@@ -119,40 +112,94 @@ class RouterClient(
                 body = scheme.formBody(username, password, token)
                     .toByteArray(Charsets.UTF_8),
                 retryOnStaleConnection = false,
+                readTimeoutMs = 10_000,
             )
-            val sid = http.cookieHeader()?.contains("sid=") == true
-            val body = response.body
-            val location = response.header("Location").orEmpty()
-            when {
-                sid || body.contains("index.asp") ||
-                    location.contains("index.asp") -> loggedIn = true
-                else -> {
-                    parseLockout(body)?.let { throw it }
-                    throw RouterException.BadCredentials()
-                }
-            }
-        } catch (e: RouterException) {
-            throw e
         } catch (e: IOException) {
-            throw RouterException.Unreachable(host, e)
+            throw RouterException.Unreachable(
+                host, e, stage = "login submit", kind = failureKind(e),
+            )
+        }
+        val sid = http.cookieHeader()?.contains("sid=") == true
+        val body = response.body
+        val location = response.header("Location").orEmpty()
+        when {
+            sid || body.contains("index.asp") ||
+                location.contains("index.asp") -> loggedIn = true
+            else -> {
+                parseLockout(body)?.let { throw it }
+                throw RouterException.BadCredentials()
+            }
         }
     }
 
+    private fun fetchLoginToken(scheme: LoginScheme, loginPagePath: String): String {
+        var lastError: IOException? = null
+        repeat(2) { attempt ->
+            try {
+                val tokenResponse = http.request(
+                    method = "POST",
+                    path = scheme.tokenPath,
+                    headers = panelHeaders(refererPath = loginPagePath) + mapOf(
+                        "Content-Type" to "application/x-www-form-urlencoded",
+                        "X-Requested-With" to "XMLHttpRequest",
+                    ),
+                    body = ByteArray(0),
+                    retryOnStaleConnection = false,
+                    readTimeoutMs = 8_000,
+                )
+                if (tokenResponse.code !in 200..299) {
+                    throw RouterException.Unreachable(
+                        host, stage = "token",
+                        kind = "HTTP ${tokenResponse.code}",
+                    )
+                }
+                val token = tokenResponse.body
+                    .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+                    .trim()
+                if (token.isEmpty() || token.contains('<')) {
+                    throw RouterException.NotARouterPanel(host)
+                }
+                return token
+            } catch (e: IOException) {
+                lastError = e
+                http.close()
+                if (attempt == 0 && retryDelayMs > 0) Thread.sleep(retryDelayMs)
+            }
+        }
+        throw RouterException.Unreachable(
+            host, lastError, stage = "token",
+            kind = lastError?.let { failureKind(it) },
+        )
+    }
+
     /**
-     * Loads the login page (and its same-host scripts) to detect the
-     * password transform/fields for this firmware. Detection only — a
-     * page that cannot be read falls back to the documented HG-series
-     * defaults and the single login attempt still proceeds.
+     * Loads the login page (and at most a few of its scripts, strictly
+     * sequentially) to detect the password transform/fields for this
+     * firmware. Detection only — any failure falls back to the
+     * documented HG-series defaults and the single login attempt still
+     * proceeds with the browser-flow improvements that need no page
+     * (pre-login cookie, Referer, pacing, raw base64 padding).
      */
     private fun detectLoginScheme(): Pair<LoginScheme, String> {
-        var pagePath = "/"
-        var page = runCatching {
-            http.request("GET", "/", headers = panelHeaders("/"))
+        fun fetchPage(path: String): HttpResponse? = runCatching {
+            http.request(
+                "GET", path,
+                headers = panelHeaders("/"),
+                retryOnStaleConnection = false,
+                closeAfterResponse = true,
+                readTimeoutMs = 6_000,
+            )
         }.getOrNull()
+
+        var pagePath = "/"
+        var page = fetchPage("/")
+        if (page == null) {
+            // Non-credential request: one retry after a short delay.
+            if (retryDelayMs > 0) Thread.sleep(retryDelayMs)
+            page = fetchPage("/")
+        }
         if (page == null || !LoginSchemeDetector.looksLikeLoginPage(page.body)) {
-            val alt = runCatching {
-                http.request("GET", "/login.asp", headers = panelHeaders("/"))
-            }.getOrNull()
+            val alt = fetchPage("/login.asp")
             if (alt != null && LoginSchemeDetector.looksLikeLoginPage(alt.body)) {
                 page = alt
                 pagePath = "/login.asp"
@@ -162,10 +209,21 @@ class RouterClient(
         if (!LoginSchemeDetector.looksLikeLoginPage(html)) {
             return LoginScheme() to pagePath
         }
-        val scripts = LoginSchemeDetector.scriptSources(html).mapNotNull { src ->
-            runCatching {
-                http.request("GET", src, headers = panelHeaders(pagePath)).body
+        val scripts = mutableListOf<String>()
+        for (src in LoginSchemeDetector.scriptSources(html).take(3)) {
+            val body = runCatching {
+                http.request(
+                    "GET", src,
+                    headers = panelHeaders(pagePath),
+                    retryOnStaleConnection = false,
+                    closeAfterResponse = true,
+                    readTimeoutMs = 4_000,
+                ).body
             }.getOrNull()
+            // A failed script means the old server is struggling;
+            // stop fetching more and go straight to the token.
+            if (body == null) break
+            scripts += body
         }
         return LoginSchemeDetector.detect(html, scripts) to pagePath
     }

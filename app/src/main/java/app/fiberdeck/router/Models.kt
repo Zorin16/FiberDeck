@@ -116,9 +116,22 @@ data class RouterSnapshot(
 
 /** Typed failures so the UI can say exactly what went wrong. */
 sealed class RouterException(message: String) : Exception(message) {
-    /** Gateway did not answer at all (wrong IP / router off / not home Wi-Fi). */
-    class Unreachable(val host: String, cause: Throwable? = null) :
-        RouterException("Router at $host did not answer") { init { initCause(cause) } }
+    /**
+     * Gateway did not answer. [stage] names the step that failed
+     * ("login page load", "token", "login submit", …) and [kind] the
+     * failure shape ("timed out", "connection reset", "HTTP 404", …) so
+     * a screenshot is decisive. Neither ever carries credentials/tokens.
+     */
+    class Unreachable(
+        val host: String,
+        cause: Throwable? = null,
+        val stage: String? = null,
+        val kind: String? = null,
+    ) : RouterException(
+        "Router at $host did not answer" +
+            (stage?.let { " during $it" } ?: "") +
+            (kind?.let { " ($it)" } ?: ""),
+    ) { init { initCause(cause) } }
 
     /** Panel answered but rejected the username/password. */
     class BadCredentials : RouterException("Username or password rejected by the router")
@@ -136,4 +149,25 @@ sealed class RouterException(message: String) : Exception(message) {
 
     class HttpError(val code: Int, val path: String) :
         RouterException("Router returned HTTP $code for $path")
+}
+
+/** Plain-language failure shape for diagnostics; never includes payloads. */
+fun failureKind(e: Throwable): String = when (e) {
+    is java.net.SocketTimeoutException -> "timed out"
+    is java.net.ConnectException -> "connection refused"
+    is java.net.UnknownHostException -> "address not found"
+    is java.net.SocketException ->
+        if (e.message?.contains("reset", ignoreCase = true) == true) {
+            "connection reset"
+        } else {
+            "connection closed"
+        }
+    is java.io.EOFException -> "empty reply"
+    is java.io.IOException ->
+        if (e.message?.contains("Empty response", ignoreCase = true) == true) {
+            "empty reply"
+        } else {
+            "network error"
+        }
+    else -> "network error"
 }

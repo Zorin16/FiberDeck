@@ -51,6 +51,30 @@ data class HttpResponse(
 }
 
 /**
+ * Transport seam so login-flow logic is unit-testable with a fake.
+ * [closeAfterResponse] sends `Connection: close` and drops the socket
+ * after the response — essential on old single-threaded ONT web
+ * servers, which may hold a keep-alive connection (and the whole
+ * server) open on responses without Content-Length.
+ */
+interface PanelTransport {
+    fun request(
+        method: String,
+        path: String,
+        headers: Map<String, String> = emptyMap(),
+        body: ByteArray? = null,
+        retryOnStaleConnection: Boolean = true,
+        closeAfterResponse: Boolean = false,
+        readTimeoutMs: Int? = null,
+    ): HttpResponse
+
+    fun cookieHeader(): String?
+    fun setCookie(name: String, value: String)
+    fun clearCookies()
+    fun close()
+}
+
+/**
  * Minimal persistent HTTP/1.1 client over a raw socket.
  *
  * Why not OkHttp: on HG-series panels the one-time login token from
@@ -66,23 +90,26 @@ class RouterHttp(
     private val port: Int = 80,
     private val connectTimeoutMs: Int = 4_000,
     private val readTimeoutMs: Int = 8_000,
-) {
+) : PanelTransport {
     private var socket: Socket? = null
     private var input: BufferedInputStream? = null
     private val cookies = LinkedHashMap<String, String>()
 
+    /** Hard deadline for the in-flight response, trickle-proof. */
+    private var responseDeadlineMs: Long = Long.MAX_VALUE
+
     val isConnected: Boolean get() = socket?.let { it.isConnected && !it.isClosed } == true
 
-    fun cookieHeader(): String? =
+    override fun cookieHeader(): String? =
         cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }.takeIf { it.isNotEmpty() }
 
-    fun setCookie(name: String, value: String) {
+    override fun setCookie(name: String, value: String) {
         cookies[name] = value
     }
 
-    fun clearCookies() = cookies.clear()
+    override fun clearCookies() = cookies.clear()
 
-    fun close() {
+    override fun close() {
         runCatching { socket?.close() }
         socket = null
         input = null
@@ -107,20 +134,22 @@ class RouterHttp(
      * callers must disable that for the login POST, whose token is bound
      * to the connection that fetched it.
      */
-    fun request(
+    override fun request(
         method: String,
         path: String,
-        headers: Map<String, String> = emptyMap(),
-        body: ByteArray? = null,
-        retryOnStaleConnection: Boolean = true,
+        headers: Map<String, String>,
+        body: ByteArray?,
+        retryOnStaleConnection: Boolean,
+        closeAfterResponse: Boolean,
+        readTimeoutMs: Int?,
     ): HttpResponse {
         val wasConnected = isConnected
         try {
-            return doRequest(method, path, headers, body)
+            return doRequest(method, path, headers, body, closeAfterResponse, readTimeoutMs)
         } catch (e: IOException) {
             close()
             if (retryOnStaleConnection && wasConnected) {
-                return doRequest(method, path, headers, body)
+                return doRequest(method, path, headers, body, closeAfterResponse, readTimeoutMs)
             }
             throw e
         }
@@ -131,8 +160,16 @@ class RouterHttp(
         path: String,
         headers: Map<String, String>,
         body: ByteArray?,
+        closeAfterResponse: Boolean,
+        readTimeoutOverrideMs: Int?,
     ): HttpResponse {
         val s = ensureSocket()
+        val effectiveReadTimeout = readTimeoutOverrideMs ?: readTimeoutMs
+        s.soTimeout = effectiveReadTimeout
+        // Overall bound, not just per-read idle: a response trickling
+        // forever (or a keep-alive body with no length) must end.
+        responseDeadlineMs = System.currentTimeMillis() +
+            maxOf(effectiveReadTimeout * 2L, effectiveReadTimeout + 4_000L)
         val out = s.getOutputStream()
         val head = StringBuilder()
         head.append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
@@ -140,7 +177,10 @@ class RouterHttp(
         head.append("User-Agent: Mozilla/5.0 (Linux; Android) FiberDeck\r\n")
         head.append("Accept: text/html,application/xhtml+xml,*/*\r\n")
         head.append("Accept-Language: en-US,en;q=0.9\r\n")
-        head.append("Connection: keep-alive\r\n")
+        head.append(
+            if (closeAfterResponse) "Connection: close\r\n"
+            else "Connection: keep-alive\r\n",
+        )
         cookieHeader()?.let { head.append("Cookie: ").append(it).append("\r\n") }
         for ((k, v) in headers) head.append(k).append(": ").append(v).append("\r\n")
         if (body != null) {
@@ -150,7 +190,15 @@ class RouterHttp(
         out.write(head.toString().toByteArray(StandardCharsets.ISO_8859_1))
         if (body != null) out.write(body)
         out.flush()
-        return readResponse()
+        val response = readResponse()
+        if (closeAfterResponse) close()
+        return response
+    }
+
+    private fun checkDeadline() {
+        if (System.currentTimeMillis() > responseDeadlineMs) {
+            throw java.net.SocketTimeoutException("Response deadline exceeded")
+        }
     }
 
     private fun readResponse(): HttpResponse {
@@ -206,6 +254,7 @@ class RouterHttp(
         val buf = ByteArrayOutputStream(256)
         var prev = -1
         while (true) {
+            checkDeadline()
             val b = inp.read()
             if (b == -1) return if (buf.size() == 0) null else buf.toString("ISO-8859-1")
             if (b == '\n'.code) {
@@ -224,6 +273,7 @@ class RouterHttp(
         val buf = ByteArray(16 * 1024)
         var remaining = length
         while (remaining > 0) {
+            checkDeadline()
             val n = inp.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
             if (n == -1) break
             out.write(buf, 0, n)
@@ -255,6 +305,7 @@ class RouterHttp(
         val out = ByteArrayOutputStream()
         val buf = ByteArray(16 * 1024)
         while (true) {
+            checkDeadline()
             val n = inp.read(buf)
             if (n == -1) break
             out.write(buf, 0, n)

@@ -1576,8 +1576,17 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun friendlyError(e: RouterException, automatic: Boolean): String = when (e) {
         is RouterException.Unreachable ->
-            "Router at ${e.host} did not answer. Make sure this phone is on the " +
-                "home Wi-Fi (not mobile data) and the gateway address is right."
+            if (e.stage != null) {
+                "Router stopped answering during ${e.stage}" +
+                    (e.kind?.let { " ($it)" } ?: "") +
+                    ". Your password was not necessarily wrong — wait a " +
+                    "few seconds and tap Connect once more. If it keeps " +
+                    "failing at the same step, send a screenshot of this " +
+                    "message."
+            } else {
+                "Router at ${e.host} did not answer. Make sure this phone is on the " +
+                    "home Wi-Fi (not mobile data) and the gateway address is right."
+            }
         is RouterException.BadCredentials ->
             if (automatic) {
                 "Saved password was rejected by the router. Enter the current " +

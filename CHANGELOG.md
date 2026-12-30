@@ -4,6 +4,20 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.0.2] — 2026-12-30
+
+Login resilience after the v1.0.1 on-device test: the panel answered
+the browser fine but the app reported "did not answer", so the
+pre-login page/script fetching was hanging or resetting on the old
+single-threaded web server. Pre-login requests are now strictly
+sequential with `Connection: close`, short bounded timeouts and an
+overall response deadline; at most three scripts are fetched and any
+failure is non-fatal, falling back to the direct token+submit flow
+with the browser-flow improvements kept. Still exactly one credential
+attempt per tap. Errors now name the failed step (login page load /
+token / login submit) and failure kind, so a screenshot pinpoints the
+stage. Router login remains to be confirmed on device.
+
 ## [1.0.1] — 2026-12-30
 
 Login fix after the first on-device test: the plain HG8245 rejected
