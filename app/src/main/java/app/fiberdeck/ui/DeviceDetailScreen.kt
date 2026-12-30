@@ -55,6 +55,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -545,6 +546,52 @@ private fun ControlStatePlaceholder(state: UiState): Boolean {
     return true
 }
 
+
+@Composable
+private fun RouterConfirmsLine(state: UiState, summary: String) {
+    val checked = state.controlState?.checkedAtMillis ?: 0L
+    val time = if (checked > 0) {
+        " · checked " + SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(checked))
+    } else {
+        ""
+    }
+    AnimatedContent(
+        targetState = "Router confirms: $summary$time",
+        transitionSpec = { fadeIn(tween(250)) togetherWith fadeOut(tween(150)) },
+        label = "routerConfirms",
+    ) { text ->
+        Text(
+            text,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
+        )
+    }
+    Spacer(Modifier.height(8.dp))
+}
+
+@Composable
+private fun BlockToggleRow(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onToggle: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.weight(1f),
+        )
+        Switch(checked = checked, onCheckedChange = onToggle, enabled = enabled)
+    }
+    Spacer(Modifier.height(10.dp))
+}
+
 @Composable
 private fun MacBlockCard(
     state: UiState,
@@ -606,7 +653,25 @@ private fun MacBlockCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(8.dp))
+                RouterConfirmsLine(
+                    state,
+                    when {
+                        entry == null -> "not in MAC filter list"
+                        filter.enabled == true && filter.mode == FilterMode.BLACKLIST -> "Wi-Fi blocked"
+                        else -> "listed, filter off/mode not confirmed"
+                    },
+                )
+                BlockToggleRow(
+                    label = "Wi-Fi blocked",
+                    checked = filter.isBlocked(mac) || entry != null,
+                    enabled = !busy &&
+                        enriched.device.linkType != LinkType.LAN,
+                    onToggle = { want ->
+                        if (want && entry == null) onBlock()
+                        if (!want && entry != null) onUnblock()
+                    },
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (entry == null) {
                         Button(
@@ -698,7 +763,35 @@ private fun InternetBlockCard(
                         fontWeight = FontWeight.Medium,
                     )
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(8.dp))
+                RouterConfirmsLine(
+                    state,
+                    when {
+                        rule == null -> "no internet-block rule"
+                        filter.enabled == true ->
+                            "internet blocked, device stays connected"
+                        else -> "rule listed, filter on/off not confirmed"
+                    },
+                )
+                if (reservedIp == null && targetIp != null) {
+                    Text(
+                        "No fixed IP yet: blocking will first reserve " +
+                            "$targetIp for this device, so the rule " +
+                            "cannot drift to another device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+                BlockToggleRow(
+                    label = "Internet blocked (stays connected)",
+                    checked = rule != null,
+                    enabled = !busy && targetIp != null,
+                    onToggle = { want ->
+                        if (want && rule == null) onBlock()
+                        if (!want && rule != null) onUnblock()
+                    },
+                )
                 if (rule == null) {
                     Button(
                         onClick = onBlock,

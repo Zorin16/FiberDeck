@@ -4,6 +4,26 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.6.0] — 2026-12-30
+
+Device block controls showed but did not work, and there was no way
+to tell which device was blocked. Audit found: the IP rule write sent
+only the source IP (dest/port/protocol fields unset, router dropped
+or neutered it), rule parsing misread stFilterIn source/dest ranges
+and mixed in USERDevice rows, block state only loaded on the detail
+screen (list badges never populated), and enable/policy were only
+set when read as off. v1.6.0: complete stFilterIn rule fields cloned
+from the page signature/template, covering-range rule matching,
+enable + blacklist policy set whenever not confirmed on, MAC/IP
+state read on Devices load (light, confirmed pages only), list
+badges (Wi-Fi blocked / Internet blocked / listed-not-confirmed),
+detail toggles + "Router confirms" line with checked time reflecting
+router state, fixed-IP reservation prompt before IP block, and a
+redacted write-attempt record (page, field names, response
+status/size, read-back verdict) in full diagnostics. Success still
+requires read-back; unconfirmed until on-device retest on another
+device.
+
 ## [1.5.0] — 2026-12-30
 
 v1.4.0 device evidence: WAN IP/gateway/VLAN/PPPoE, CPU/memory/uptime

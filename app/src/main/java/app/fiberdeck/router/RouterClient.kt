@@ -1060,6 +1060,7 @@ class RouterClient(
         val sessionExpired: Boolean = false,
         val tokenMissing: Boolean = false,
         val ioError: Boolean = false,
+        val responseBytes: Int = 0,
     )
 
     /**
@@ -1073,6 +1074,18 @@ class RouterClient(
      * report. Never page values, credentials, cookies or hashes.
      */
     internal val probeLog = mutableListOf<String>()
+
+    /**
+     * Redacted write-attempt record for diagnostics: page, CGI kind,
+     * field NAMES only (never values — no MAC/IP/token), response
+     * status/size, and the caller's read-back verdict.
+     */
+    internal val writeLog = mutableListOf<String>()
+
+    internal fun recordWrite(line: String) {
+        writeLog += line
+        while (writeLog.size > 60) writeLog.removeAt(0)
+    }
     internal var lastLoginDiagnostics: String? = null
 
     internal fun recordProbe(feature: String, path: String, body: String?, code: Int?) {
@@ -1166,6 +1179,12 @@ class RouterClient(
         } else {
             probeLog.forEach { appendLine(it) }
         }
+        appendLine("--- write attempts (field names only) ---")
+        if (writeLog.isEmpty()) {
+            appendLine("none yet")
+        } else {
+            writeLog.forEach { appendLine(it) }
+        }
         appendLine("--- menu discovery ---")
         if (menuTreeLog.isEmpty()) {
             appendLine("none yet")
@@ -1207,6 +1226,9 @@ class RouterClient(
         }
 
         /** Fetches and parses one form page; null when missing/unreadable. */
+        fun recordWriteResult(note: String) =
+            this@RouterClient.recordWrite("write $note")
+
         fun fetchPage(path: String): PanelPage? {
             val response = fetch(path)
             recordProbe("page", path, response.body, response.code)
@@ -1243,8 +1265,14 @@ class RouterClient(
             actionPathOverride: String? = null,
             includeRequestFile: Boolean = true,
         ): PostOutcome {
-            val token = page.token ?: fetchWriteToken()
-                ?: return PostOutcome(code = -1, tokenMissing = true)
+            val fieldNames = (fields.map { "x." + it.first } +
+                yFields.map { "y." + it.first }).joinToString(",")
+            val token = page.token ?: fetchWriteToken() ?: run {
+                recordWrite(
+                    "write ${page.path} $kind fields=[$fieldNames] -> no token, not sent",
+                )
+                return PostOutcome(code = -1, tokenMissing = true)
+            }
             val request = PanelWrite.buildWriteRequest(
                 pagePath = page.path,
                 kind = kind,
@@ -1267,13 +1295,24 @@ class RouterClient(
                 )
             } catch (_: IOException) {
                 http.close()
+                recordWrite(
+                    "write ${page.path} $kind fields=[$fieldNames] -> IO error",
+                )
                 return PostOutcome(code = -1, ioError = true)
             }
+            val bytes = response.body.toByteArray(Charsets.UTF_8).size
+            recordWrite(
+                "write ${page.path} $kind fields=[$fieldNames] -> " +
+                    "HTTP ${response.code}, $bytes bytes",
+            )
             if (looksLikeLoginPage(response.body)) {
                 loggedIn = false
-                return PostOutcome(code = response.code, sessionExpired = true)
+                return PostOutcome(
+                    code = response.code, sessionExpired = true,
+                    responseBytes = bytes,
+                )
             }
-            return PostOutcome(code = response.code)
+            return PostOutcome(code = response.code, responseBytes = bytes)
         }
 
         private fun fetchWriteToken(): String? {

@@ -397,11 +397,20 @@ private fun DeviceRow(
     val device = enriched.device
     val online = device.online != false
     val mac = enriched.macAddress
-    val macBlocked = mac != null &&
-        (state.controlState?.macFilter as? PageResult.Ok)?.value?.isBlocked(mac) == true
-    val ipBlocked = device.ipAddress != null &&
-        (state.controlState?.ipFilter as? PageResult.Ok)?.value
-            ?.isBlocked(device.ipAddress) == true
+    val blockState = app.fiberdeck.router.deviceBlockState(
+        mac = mac,
+        ip = device.ipAddress,
+        macFilter = (state.controlState?.macFilter as? PageResult.Ok)?.value,
+        ipFilter = (state.controlState?.ipFilter as? PageResult.Ok)?.value,
+    )
+    val macBlocked = blockState ==
+        app.fiberdeck.router.DeviceBlockState.WIFI_BLOCKED ||
+        blockState == app.fiberdeck.router.DeviceBlockState.BOTH
+    val ipBlocked = blockState ==
+        app.fiberdeck.router.DeviceBlockState.INTERNET_BLOCKED ||
+        blockState == app.fiberdeck.router.DeviceBlockState.BOTH
+    val listedUnconfirmed = blockState ==
+        app.fiberdeck.router.DeviceBlockState.LISTED_UNCONFIRMED
 
     Card(
         shape = RoundedCornerShape(22.dp),
@@ -500,7 +509,7 @@ private fun DeviceRow(
                     )
                 }
                 AnimatedVisibility(
-                    visible = macBlocked || ipBlocked,
+                    visible = macBlocked || ipBlocked || listedUnconfirmed,
                     enter = fadeIn(tween(250)) + expandVertically(tween(250)),
                     exit = fadeOut(tween(200)) + shrinkVertically(tween(200)),
                 ) {
@@ -513,6 +522,12 @@ private fun DeviceRow(
                         }
                         if (ipBlocked) {
                             BlockBadge("Internet blocked", Icons.Rounded.Block)
+                        }
+                        if (listedUnconfirmed) {
+                            BlockBadge(
+                                "Block listed — not confirmed on",
+                                Icons.Rounded.Block,
+                            )
                         }
                     }
                 }

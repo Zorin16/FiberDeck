@@ -733,3 +733,19 @@ logs in as telecomadmin but feature-detects anyway.
   retry of the failed read; writes are never resent.
 - Never probe-all automatically: the old single-threaded server
   loses the session under a request storm.
+
+## 9. v1.6.0 device-block audit (unconfirmed until retest)
+
+- V1R006 stFilterIn(Domain,Protocol,SourceIPStart,SourcePortStart,
+  DestIPStart,DestPortStart,SourceIPEnd,SourcePortEnd,DestIPEnd,
+  DestPortEnd); source range = LAN device, covering rules count.
+  Rule writes now send every signature field (dest/ports default
+  any, cloned from an existing rule when present).
+- stPortFilter ipFilterInRight/ipFilterInPolicy: enable + blacklist
+  policy are set whenever not read as on/blacklist (policy value
+  from the page's own select options). Semantics still to confirm
+  on device; read-back verdict recorded in diagnostics write log
+  (field names only, no values).
+- Block state for badges/toggles is read from macfilter/ipincoming
+  on Devices load; "blocked" badge requires filter on (+blacklist
+  for MAC), otherwise "listed — not confirmed on".

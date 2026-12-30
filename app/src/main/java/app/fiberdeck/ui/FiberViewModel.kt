@@ -310,6 +310,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 saveWidgetSnapshot(snapshot)
                 recordCountersOnce()
+                loadControlState(light = true)
             } catch (e: RouterException) {
                 newClient.close()
                 _state.update {
@@ -357,6 +358,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 saveWidgetSnapshot(snapshot)
                 recordCountersOnce()
+                loadControlState(light = true)
             } catch (e: RouterException) {
                 _state.update {
                     it.copy(
@@ -489,14 +491,27 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun loadControlState() {
+    fun loadControlState(light: Boolean = false) {
         val current = client ?: return
         if (_state.value.controlLoading) return
         _state.update { it.copy(controlLoading = true) }
         viewModelScope.launch {
             try {
-                val control = current.loadDeviceControlState()
-                _state.update { it.copy(controlLoading = false, controlState = control) }
+                val control = current.loadDeviceControlState(light = light)
+                _state.update { state ->
+                    val merged = if (light &&
+                        control.reservations is PageResult.Unavailable &&
+                        state.controlState?.reservations is PageResult.Ok
+                    ) {
+                        control.copy(
+                            reservations = state.controlState.reservations,
+                            lan = state.controlState.lan,
+                        )
+                    } else {
+                        control
+                    }
+                    state.copy(controlLoading = false, controlState = merged)
+                }
                 refreshDiagnostics()
             } catch (e: RouterException) {
                 _state.update { it.copy(controlLoading = false) }

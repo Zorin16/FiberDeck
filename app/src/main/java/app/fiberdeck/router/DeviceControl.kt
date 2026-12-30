@@ -35,6 +35,9 @@ data class MacFilterState(
 
     fun entryFor(mac: String): MacFilterEntry? =
         entries.firstOrNull { PanelWrite.macEquals(it.macAddress, mac) }
+
+    /** In the list, regardless of filter on/off or mode. */
+    fun isListed(mac: String): Boolean = entryFor(mac) != null
 }
 
 data class IpFilterRule(
@@ -44,6 +47,8 @@ data class IpFilterRule(
     val protocol: String?,
     val enabled: Boolean?,
     val fields: Map<String, String>,
+    val destStartIp: String? = null,
+    val destEndIp: String? = null,
 ) {
     fun coversIp(ip: String): Boolean {
         val value = PanelWrite.ipv4ToLong(ip) ?: return false
@@ -66,8 +71,10 @@ data class IpFilterState(
     val rules: List<IpFilterRule>,
     val configDomain: String?,
 ) {
+    /** Exact-IP rule preferred; otherwise any rule whose range covers [ip]. */
     fun ruleForIp(ip: String): IpFilterRule? =
         rules.firstOrNull { it.isExactIpRule(ip) && it.enabled != false }
+            ?: rules.firstOrNull { it.coversIp(ip) && it.enabled != false }
 
     fun isBlocked(ip: String): Boolean = enabled != false && ruleForIp(ip) != null
 }
@@ -96,7 +103,36 @@ data class DeviceControlState(
     val ipFilter: PageResult<IpFilterState>,
     val reservations: PageResult<List<DhcpReservation>>,
     val lan: LanConfig,
+    /** When this state was read from the router (epoch millis). */
+    val checkedAtMillis: Long = 0L,
 )
+
+/** Router-confirmed block state for one device (badge / toggle source). */
+enum class DeviceBlockState {
+    NONE, WIFI_BLOCKED, INTERNET_BLOCKED, BOTH,
+    /** Listed/ruled on the router but filter off/mode unreadable. */
+    LISTED_UNCONFIRMED,
+}
+
+fun deviceBlockState(
+    mac: String?,
+    ip: String?,
+    macFilter: MacFilterState?,
+    ipFilter: IpFilterState?,
+): DeviceBlockState {
+    // Badge says "blocked" only with router-confirmed on+blacklist;
+    // listed-but-unconfirmed gets its own honest badge.
+    val wifi = mac != null && macFilter?.isListed(mac) == true &&
+        macFilter.enabled == true && macFilter.mode == FilterMode.BLACKLIST
+    val internet = ip != null && ipFilter?.ruleForIp(ip) != null &&
+        ipFilter.enabled == true
+    if (wifi && internet) return DeviceBlockState.BOTH
+    if (wifi) return DeviceBlockState.WIFI_BLOCKED
+    if (internet) return DeviceBlockState.INTERNET_BLOCKED
+    val listed = (mac != null && macFilter?.isListed(mac) == true) ||
+        (ip != null && ipFilter?.ruleForIp(ip) != null)
+    return if (listed) DeviceBlockState.LISTED_UNCONFIRMED else DeviceBlockState.NONE
+}
 
 object DeviceControlParse {
 
@@ -135,8 +171,19 @@ object DeviceControlParse {
                 parseMode(match.groupValues[1])
                     .takeIf { it != FilterMode.UNKNOWN }?.let { return it }
             }
+        // Config-row numeric policy/right + option value->label mapping
+        // (stPortFilter ipFilterInPolicy on V1R006).
+        configRow?.fields?.entries
+            ?.filter { it.key.contains("policy", true) || it.key.contains("right", true) ||
+                it.key.contains("mode", true) }
+            ?.forEach { (_, value) ->
+                page.selectOptions.entries
+                    .firstOrNull { it.value == value.trim() }
+                    ?.let { parseMode(it.key).takeIf { m -> m != FilterMode.UNKNOWN }
+                        ?.let { m -> return m } }
+            }
         // Numeric mode variable + option value->label mapping on the page.
-        val numericMode = Regex("""(?i)(?:filtermode|mode)\s*=\s*["']?(\d+)""")
+        val numericMode = Regex("""(?i)(?:filtermode|mode|policy)\s*=\s*["']?(\d+)""")
             .find(page.html)?.groupValues?.get(1)
         if (numericMode != null) {
             page.selectOptions.entries
@@ -300,23 +347,33 @@ object DeviceControlParse {
             else -> null
         }
         val rules = page.rows.mapNotNull { row ->
+            // Config row (stPortFilter) and device rows (USERDevice) are
+            // not rules, even though the page mixes them in.
+            if (row.constructor.contains("PortFilter", true) ||
+                row.constructor.contains("USERDevice", true) ||
+                row.fields.keys.any { it.equals("HostName", true) }
+            ) {
+                return@mapNotNull null
+            }
             val ips = row.args.mapNotNull { Parsers.findIpv4(it) }
             if (ips.isEmpty()) return@mapNotNull null
             val domain = row.domain.orEmpty()
             val filterish = domain.contains("filter", true) ||
                 row.constructor.contains("filter", true) ||
-                row.constructor.contains("ip", true) ||
                 row.fields.keys.any {
-                    it.contains("lan", true) && it.contains("ip", true) ||
+                    it.contains("SourceIP", true) || it.contains("LanStart", true) ||
                         it.contains("protocol", true)
                 }
             if (!filterish) return@mapNotNull null
-            val lanStart = row.field("LanStart", "LANStart", "StartIp", "StartIP", "LanIp", "SourceIp")
+            // V1R006 stFilterIn(Domain,Protocol,SourceIPStart,
+            // SourcePortStart,DestIPStart,DestPortStart,SourceIPEnd,
+            // SourcePortEnd,DestIPEnd,DestPortEnd): source = LAN device.
+            val lanStart = row.field("SourceIPStart", "LanStart", "LANStart", "StartIp", "LanIp")
                 ?.let { Parsers.findIpv4(it) }
                 ?: ips.getOrNull(0)
-            val lanEnd = row.field("LanEnd", "LANEnd", "EndIp", "EndIP")
+            val lanEnd = row.field("SourceIPEnd", "LanEnd", "LANEnd", "EndIp")
                 ?.let { Parsers.findIpv4(it) }
-                ?: ips.getOrNull(1)
+                ?: lanStart
             IpFilterRule(
                 domain = row.domain,
                 lanStartIp = lanStart,
@@ -324,6 +381,10 @@ object DeviceControlParse {
                 protocol = row.field("Protocol"),
                 enabled = parseBool(row.field("Enable")),
                 fields = row.fields,
+                destStartIp = row.field("DestIPStart", "WanStart", "DestIp")
+                    ?.let { Parsers.findIpv4(it) },
+                destEndIp = row.field("DestIPEnd", "WanEnd")
+                    ?.let { Parsers.findIpv4(it) },
             )
         }
         val config = configRow(page, "X_HW_Security", "IpFilter", "IPFilter")
@@ -336,6 +397,76 @@ object DeviceControlParse {
             rules = rules,
             configDomain = config?.domain,
         )
+    }
+
+
+    /**
+     * Complete IP-filter rule fields for exactly [targetIp], built from
+     * the page's own signature/hints (V1R006 stFilterIn: Protocol,
+     * SourceIPStart/End, SourcePortStart/End, DestIPStart/End,
+     * DestPortStart/End). Sending only the source IP (pre-v1.6.0) left
+     * dest/port fields unset and the router dropped or neutered the
+     * rule. Existing rules are cloned as templates where present;
+     * otherwise dest/ports default to "any". Null when the page does
+     * not name a source-IP field — never guess.
+     */
+    fun buildIpRuleFields(
+        page: PanelPage,
+        state: IpFilterState,
+        targetIp: String,
+    ): List<Pair<String, String>>? {
+        val signatureFields = page.signatures.values
+            .firstOrNull { fields -> fields.any { it.contains("SourceIPStart", true) || it.contains("LanStart", true) } }
+            ?: page.rows.filter { it.constructor.contains("FilterIn", true) }
+                .flatMap { it.fields.keys }.distinct()
+                .takeIf { it.isNotEmpty() }
+            ?: return null
+        val sample = state.rules.firstOrNull()
+        fun sampleValue(field: String): String? =
+            sample?.fields?.entries
+                ?.firstOrNull { it.key.equals(field, true) }?.value
+                ?.takeIf { it.isNotBlank() }
+        val allProtocol = page.selectOptions.entries
+            .firstOrNull { it.key == "all" }?.value
+            ?: sample?.protocol?.takeIf { it.isNotBlank() } ?: "ALL"
+        val fields = mutableListOf<Pair<String, String>>()
+        var sawSource = false
+        for (field in signatureFields) {
+            if (field.equals("domain", true)) continue
+            val value = when {
+                field.contains("SourceIPStart", true) ||
+                    field.contains("LanStart", true) -> {
+                    sawSource = true; targetIp
+                }
+                field.contains("SourceIPEnd", true) ||
+                    field.contains("LanEnd", true) -> targetIp
+                field.contains("DestIPStart", true) || field.contains("WanStart", true) ->
+                    sampleValue(field) ?: "0.0.0.0"
+                field.contains("DestIPEnd", true) || field.contains("WanEnd", true) ->
+                    sampleValue(field) ?: "255.255.255.255"
+                field.contains("PortStart", true) -> sampleValue(field) ?: "0"
+                field.contains("PortEnd", true) -> sampleValue(field) ?: "65535"
+                field.contains("Protocol", true) -> allProtocol
+                field.contains("Enable", true) -> "1"
+                field.contains("Action", true) || field.contains("Mode", true) ->
+                    page.selectOptions["blacklist"] ?: sampleValue(field)
+                else -> sampleValue(field)
+            }
+            if (value != null) fields.add(field to value)
+        }
+        // Hint-only fields the signature missed (enable/action).
+        for ((key, _) in page.writeFieldHints) {
+            val field = key.substringAfter('.')
+            if (fields.any { it.first.equals(field, true) }) continue
+            when {
+                field.contains("Enable", true) -> fields.add(field to "1")
+                field.contains("SourceIPStart", true) -> {
+                    sawSource = true; fields.add(field to targetIp)
+                }
+                field.contains("SourceIPEnd", true) -> fields.add(field to targetIp)
+            }
+        }
+        return if (sawSource) fields else null
     }
 
     // ---- DHCP static reservations ----------------------------------------------

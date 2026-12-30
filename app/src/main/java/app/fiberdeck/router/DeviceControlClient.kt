@@ -170,11 +170,24 @@ private fun RouterClient.PanelSession.readLanConfig(
 
 // ---- load state ----------------------------------------------------------------
 
-suspend fun RouterClient.loadDeviceControlState(): DeviceControlState =
+/**
+ * [light] = Devices-list load: only the two confirmed filter pages
+ * (paced, cached paths) for badges; DHCP/LAN probing is skipped so a
+ * list refresh never storms the panel. Detail screen uses full load.
+ */
+suspend fun RouterClient.loadDeviceControlState(
+    light: Boolean = false,
+): DeviceControlState =
     withPanelSession { session ->
         val macFound = session.findMacFilterPage()
         val ipFound = session.findIpFilterPage()
-        val dhcpFound = session.findDhcpStaticPage()
+        val dhcpFound = if (light &&
+            session.identifiedPages["DHCP static IP"] == null
+        ) {
+            FoundPage(null, "Fixed IP reservations load on the device screen.")
+        } else {
+            session.findDhcpStaticPage()
+        }
         DeviceControlState(
             macFilter = macFound.page?.let {
                 PageResult.Ok(DeviceControlParse.parseMacFilter(it))
@@ -185,7 +198,12 @@ suspend fun RouterClient.loadDeviceControlState(): DeviceControlState =
             reservations = dhcpFound.page?.let {
                 PageResult.Ok(DeviceControlParse.parseReservations(it))
             } ?: PageResult.Unavailable(dhcpFound.unavailableReason!!),
-            lan = session.readLanConfig(dhcpFound.page),
+            lan = if (light) {
+                LanConfig(session.host, null, null, null)
+            } else {
+                session.readLanConfig(dhcpFound.page)
+            },
+            checkedAtMillis = System.currentTimeMillis(),
         )
     }
 
@@ -254,6 +272,10 @@ private fun RouterClient.PanelSession.macBlock(
     // would do the opposite of blocking and could kick everything else.
     val needsModeSwitch = state.mode == FilterMode.WHITELIST
     val needsEnable = state.enabled == false
+    // Unknown enable/mode: still set them when the page names the
+    // fields — a listed entry with the filter off blocks nothing.
+    val wantEnable = state.enabled != true
+    val wantBlacklist = state.mode != FilterMode.BLACKLIST
     val configFields = DeviceControlParse.configRow(
         page, "MacFilter", "MACFilter", "WlanMac", "WLANMac",
     )?.fields?.keys.orEmpty()
@@ -329,13 +351,19 @@ private fun RouterClient.PanelSession.macBlock(
         }
     }
 
-    if (needsEnable || needsModeSwitch) {
+    if ((wantEnable && enableField != null) ||
+        (wantBlacklist && modeField != null && blacklistValue != null)
+    ) {
         val fields = mutableListOf<Pair<String, String>>()
-        if (needsEnable && enableField != null) fields.add(enableField to "1")
-        if (needsModeSwitch && modeField != null && blacklistValue != null) {
+        if (wantEnable && enableField != null) fields.add(enableField to "1")
+        if (wantBlacklist && modeField != null && blacklistValue != null) {
             fields.add(modeField to blacklistValue)
         }
-        val outcome = postWrite(page, CgiKind.SET, configDomain!!, fields)
+        val outcome = if (configDomain == null) {
+            RouterClient.PostOutcome(code = -1, tokenMissing = true)
+        } else {
+            postWrite(page, CgiKind.SET, configDomain, fields)
+        }
         if (outcome.tokenMissing) {
             return WriteResult.SentButUnconfirmed(
                 "The block entry was sent, but no write token was available " +
@@ -353,6 +381,10 @@ private fun RouterClient.PanelSession.macBlock(
         )
     val after = DeviceControlParse.parseMacFilter(readBackPage)
     val entryPresent = after.entryFor(mac) != null
+    recordWriteResult(
+        "macBlock read-back: entryPresent=$entryPresent " +
+            "enabled=${after.enabled} mode=${after.mode}",
+    )
     return when {
         !entryPresent -> WriteResult.Failed(
             "The router did not keep the MAC filter entry for $mac. " +
@@ -419,6 +451,7 @@ private fun RouterClient.PanelSession.macUnblock(
     val readBackPage = readBack(page.path)
         ?: return unconfirmedAfterPost(outcome, "MAC unblock")
     val after = DeviceControlParse.parseMacFilter(readBackPage)
+    recordWriteResult("macUnblock read-back: entryGone=${after.entryFor(mac) == null}")
     return if (after.entryFor(mac) == null) {
         WriteResult.Confirmed(
             "$mac was removed from the WLAN MAC filter list. It can join " +
@@ -515,52 +548,24 @@ private fun RouterClient.PanelSession.internetBlock(
     val ruleOutcome = if (existingRule != null) {
         RouterClient.PostOutcome(code = 200)
     } else {
-        // Step 2: add the outgoing/incoming blacklist rule for exactly this IP.
-        val ruleSignatureFields = ipPage.rows
-            .filter { row -> row.args.any { Parsers.findIpv4(it) != null } }
-            .flatMap { it.fields.keys }
-            .toSet()
-        val lanStartField = PanelWrite.identifyField(
-            ipPage, ruleSignatureFields, "LanStart", "LANStart", "StartIp", "StartIP",
-            "LanIp", "SourceIp", "SrcIp",
-        ) ?: return WriteResult.Unavailable(
-            "The IP filter page was found and $targetIp is now reserved, but " +
-                "FiberDeck could not identify the rule's LAN IP field on this " +
-                "firmware, so it will not guess the rule write.",
-        )
-        val lanEndField = PanelWrite.identifyField(
-            ipPage, ruleSignatureFields, "LanEnd", "LANEnd", "EndIp", "EndIP",
-        )
+        // Step 2: complete rule (source+dest+ports+protocol) from the
+        // page's own stFilterIn signature — source-only was dropped.
+        val fields = DeviceControlParse.buildIpRuleFields(ipPage, ipState, targetIp)
+            ?: return WriteResult.Unavailable(
+                "The IP filter page was found and $targetIp is now reserved, but " +
+                    "FiberDeck could not identify the rule's LAN IP field on this " +
+                    "firmware, so it will not guess the rule write.",
+            )
         val collection = ipPage.action(CgiKind.ADD, "IpFilter")?.xPath
             ?: ipPage.action(CgiKind.ADD, "Filter")?.xPath
             ?: ipPage.action(CgiKind.ADD, "Security")?.xPath
             ?: ipState.rules.firstNotNullOfOrNull { it.domain?.let(PanelWrite::parentPath) }
+            ?: ipState.configDomain?.let { "$it.IpFilterIn" }
             ?: return WriteResult.Unavailable(
                 "The IP filter page was found and $targetIp is now reserved, " +
                     "but FiberDeck could not identify where new rules are " +
                     "added on this firmware, so it will not guess the rule write.",
             )
-        val fields = mutableListOf(lanStartField to targetIp)
-        if (lanEndField != null && lanEndField != lanStartField) {
-            fields.add(lanEndField to targetIp)
-        }
-        PanelWrite.identifyField(ipPage, ruleSignatureFields, "Protocol")?.let { field ->
-            val allValue = ipPage.selectOptions.entries
-                .firstOrNull { it.key == "all" }?.value
-                ?: ipState.rules.firstNotNullOfOrNull { it.protocol }
-                ?: "ALL"
-            fields.add(field to allValue)
-        }
-        ruleSignatureFields.firstOrNull { it.contains("enable", true) }?.let {
-            fields.add(it to "1")
-        }
-        // Direction/action/mode fields only when the page names them and a
-        // blacklist value is readable from its own options.
-        PanelWrite.identifyField(ipPage, ruleSignatureFields, "Action", "Mode")
-            ?.let { field ->
-                ipPage.selectOptions["blacklist"]?.let { fields.add(field to it) }
-            }
-
         postWrite(ipPage, CgiKind.ADD, collection, fields)
     }
 
@@ -583,12 +588,29 @@ private fun RouterClient.PanelSession.internetBlock(
     // readable 0 -> 1, or set 1 on the known incoming page, and say so.
     var toggleNote = ""
     val toggleField = if (ipState.outgoing == true) "IpFilterOutRight" else "IpFilterInRight"
-    if (ipState.enabled != true) {
+    if (ipState.enabled != true || ipState.mode != FilterMode.BLACKLIST) {
+        val toggleFields = mutableListOf(toggleField to "1")
+        // Policy/mode field (stPortFilter ipFilterInPolicy): set the
+        // page's own blacklist value when identifiable — a rule under
+        // whitelist/hybrid policy does not block this device.
+        val configFields = DeviceControlParse.configRow(
+            ipPage, "X_HW_Security", "IpFilter", "IPFilter",
+        )?.fields?.keys.orEmpty()
+        val policyField = PanelWrite.identifyField(
+            ipPage, configFields, "IpFilterInPolicy", "IpFilterOutPolicy",
+            "FilterPolicy", "Policy",
+        )
+        val blacklistValue = ipPage.selectOptions["blacklist"]
+        if (policyField != null && blacklistValue != null &&
+            ipState.mode != FilterMode.BLACKLIST
+        ) {
+            toggleFields.add(policyField to blacklistValue)
+        }
         val toggleOutcome = postWrite(
             page = ipPage,
             kind = CgiKind.SET,
             xPath = ipState.configDomain ?: SECURITY_OBJECT,
-            fields = listOf(toggleField to "1"),
+            fields = toggleFields,
             actionPathOverride = "/html/security/set.cgi",
         )
         toggleNote = if (toggleOutcome.tokenMissing || toggleOutcome.code == 403) {
@@ -605,6 +627,10 @@ private fun RouterClient.PanelSession.internetBlock(
         ?: return unconfirmedAfterPost(ruleOutcome, "internet block")
     val after = DeviceControlParse.parseIpFilter(readBackPage)
     val rulePresent = after.ruleForIp(targetIp) != null
+    recordWriteResult(
+        "ipBlock read-back: rulePresent=$rulePresent " +
+            "enabled=${after.enabled} mode=${after.mode} rules=${after.rules.size}",
+    )
     return when {
         !rulePresent -> WriteResult.Failed(
             "The router did not keep an IP filter rule for $targetIp. " +
@@ -686,6 +712,7 @@ private fun RouterClient.PanelSession.internetUnblock(
     val stillBlocked = after.rules.any { rule ->
         targetIps.any { rule.isExactIpRule(it) }
     }
+    recordWriteResult("ipUnblock read-back: ruleGone=${!stillBlocked}")
     return if (!stillBlocked) {
         WriteResult.Confirmed(
             "The IP filter rule for ${targetIps.joinToString(" / ")} was " +

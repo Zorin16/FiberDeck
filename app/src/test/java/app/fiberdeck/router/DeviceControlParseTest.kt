@@ -199,4 +199,115 @@ class DeviceControlParseTest {
         assertFalse(DeviceControlParse.isDhcpStaticPage(page))
         assertEquals(0, DeviceControlParse.parseReservations(page).size)
     }
+
+    // ---- v1.6.0: device-confirmed V1R006 shapes --------------------------
+
+    private val v1r006IpHtml = """
+        <html><body><h1>IP Filter</h1>
+        <select id="FilterPolicy">
+          <option value="0" selected>Blacklist</option>
+          <option value="1">Whitelist</option>
+        </select>
+        <script>
+        function stPortFilter(domain, ipFilterInRight, ipFilterInPolicy)
+        { this.domain = domain; }
+        function stFilterIn(Domain, Protocol, SourceIPStart, SourcePortStart,
+          DestIPStart, DestPortStart, SourceIPEnd, SourcePortEnd, DestIPEnd,
+          DestPortEnd) { this.Domain = Domain; }
+        function USERDevice(Domain, IpAddr, MacAddr, HostName)
+        { this.Domain = Domain; }
+        var PortFilter = new Array(new stPortFilter(
+          "InternetGatewayDevice.X_HW_Security", "1", "0"), null);
+        var FilterInList = new Array(new stFilterIn(
+          "InternetGatewayDevice.X_HW_Security.IpFilterIn.1", "ALL",
+          "192.168.100.50", "0", "0.0.0.0", "0",
+          "192.168.100.60", "65535", "255.255.255.255", "65535"), null);
+        var UserDevs = new Array(new USERDevice(
+          "InternetGatewayDevice.LANDevice.1.Hosts.Host.1",
+          "192.168.100.50", "AA:BB:CC:DD:EE:FF", "desktop"), null);
+        Form.addParameter('x.IpFilterInRight', getCheckVal('EnableIpFilter'));
+        Form.addParameter('x.IpFilterInPolicy', getSelectVal('FilterPolicy'));
+        </script></body></html>
+    """.trimIndent()
+
+    @Test
+    fun `v1r006 ip filter parses source range and ignores device rows`() {
+        val page = PanelWrite.parsePage("/html/security/ipincoming.asp", v1r006IpHtml)
+        val state = DeviceControlParse.parseIpFilter(page)
+        assertEquals(1, state.rules.size)
+        assertEquals("192.168.100.50", state.rules[0].lanStartIp)
+        assertEquals("192.168.100.60", state.rules[0].lanEndIp)
+        assertEquals("0.0.0.0", state.rules[0].destStartIp)
+        // Covering range counts as blocked, outside does not.
+        assertTrue(state.isBlocked("192.168.100.55"))
+        assertFalse(state.isBlocked("192.168.100.61"))
+        assertEquals(FilterMode.BLACKLIST, state.mode)
+    }
+
+    @Test
+    fun `ip rule builder sends complete fields`() {
+        val page = PanelWrite.parsePage("/html/security/ipincoming.asp", v1r006IpHtml)
+        val state = DeviceControlParse.parseIpFilter(page)
+        val fields = DeviceControlParse.buildIpRuleFields(
+            page, state, "192.168.100.70",
+        )!!.toMap()
+        assertEquals("192.168.100.70", fields["SourceIPStart"])
+        assertEquals("192.168.100.70", fields["SourceIPEnd"])
+        assertEquals("0.0.0.0", fields["DestIPStart"])
+        assertEquals("255.255.255.255", fields["DestIPEnd"])
+        assertEquals("0", fields["SourcePortStart"])
+        assertEquals("65535", fields["DestPortEnd"])
+        assertEquals("ALL", fields["Protocol"])
+    }
+
+    @Test
+    fun `badge state combines mac and ip router state`() {
+        val macPage = PanelWrite.parsePage(
+            "/html/security/wlanmacfilter.asp", wlanMacFilterHtml,
+        )
+        val macState = DeviceControlParse.parseMacFilter(macPage)
+        val ipPage = PanelWrite.parsePage(
+            "/html/security/ipincoming.asp", v1r006IpHtml,
+        )
+        val ipState = DeviceControlParse.parseIpFilter(ipPage)
+        assertEquals(
+            DeviceBlockState.BOTH,
+            deviceBlockState("AA:BB:CC:DD:EE:FF", "192.168.100.55", macState, ipState),
+        )
+        assertEquals(
+            DeviceBlockState.WIFI_BLOCKED,
+            deviceBlockState("AA:BB:CC:DD:EE:FF", "192.168.100.99", macState, ipState),
+        )
+        assertEquals(
+            DeviceBlockState.INTERNET_BLOCKED,
+            deviceBlockState("00:11:22:33:44:55", "192.168.100.55", macState, ipState),
+        )
+        assertEquals(
+            DeviceBlockState.NONE,
+            deviceBlockState("00:11:22:33:44:55", "192.168.100.99", macState, ipState),
+        )
+        // Listed but filter off -> unconfirmed, never shown as blocked.
+        val offMac = macState.copy(enabled = false)
+        assertEquals(
+            DeviceBlockState.LISTED_UNCONFIRMED,
+            deviceBlockState("AA:BB:CC:DD:EE:FF", "192.168.100.99", offMac, ipState),
+        )
+    }
+
+    @Test
+    fun `v1r006 mac filter listed state`() {
+        val html = """
+            <html><body><script>
+            function stMacFilter(domain, MACAddress) { this.domain = domain; }
+            var list = new Array(new stMacFilter(
+              "InternetGatewayDevice.X_HW_Security.MacFilter.1",
+              "AA:BB:CC:DD:EE:FF"), null);
+            </script></body></html>
+        """.trimIndent()
+        val page = PanelWrite.parsePage("/html/security/macfilter.asp", html)
+        assertTrue(DeviceControlParse.isWlanMacFilterPage(page))
+        val state = DeviceControlParse.parseMacFilter(page)
+        assertTrue(state.isListed("aa:bb:cc:dd:ee:ff"))
+        assertFalse(state.isListed("00:11:22:33:44:55"))
+    }
 }
