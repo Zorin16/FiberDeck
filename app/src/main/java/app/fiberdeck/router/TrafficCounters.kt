@@ -243,9 +243,17 @@ object TrafficCounters {
         ) {
             return null
         }
-        // Confirmed positional orders on the plain HG8245. The domain
-        // argument, when present, is args[0]; numeric values follow.
-        val offset = if (row.domain != null) 1 else 0
+        // Confirmed positional orders on the plain HG8245. A leading
+        // non-numeric argument is the domain/placeholder
+        // (PONPackageInfo(_,PacketsSent,PacketsReceived)); numeric
+        // counter values follow it.
+        val offset = if (row.args.firstOrNull()
+                ?.let { parseCounterValue(it) } == null
+        ) {
+            1
+        } else {
+            0
+        }
         fun num(i: Int): Long? =
             row.args.getOrNull(offset + i)?.let { parseCounterValue(it) }
         val name = row.constructor.lowercase()

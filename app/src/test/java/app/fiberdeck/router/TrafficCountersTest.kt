@@ -234,8 +234,9 @@ class TrafficCountersTest {
             </script>
         """.trimIndent()
         val wlan = TrafficCounters.parsePage("/html/status/wlaninfo.asp", html)
-        assertEquals(3_000L, wlan.single().rxBytes)
-        assertEquals(1_000L, wlan.single().txBytes)
+            .first { it.constructor == "stPacketInfo" }
+        assertEquals(3_000L, wlan.rxBytes)
+        assertEquals(1_000L, wlan.txBytes)
         val eth = TrafficCounters.parsePage("/html/status/ethinfo.asp", html)
             .first { it.constructor == "LANStats" }
         assertEquals(4_000L, eth.rxBytes)

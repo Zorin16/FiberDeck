@@ -60,6 +60,16 @@ object LiveStatsLogic {
         ) {
             return null
         }
+        // Byte counters exist but a direction reset: no rate at all
+        // unless packet rates survive to show honestly.
+        val bytesPresent = previous.rxBytes != null &&
+            current.rxBytes != null && previous.txBytes != null &&
+            current.txBytes != null
+        if (bytesPresent && (downBytes == null || upBytes == null) &&
+            downPps == null && upPps == null
+        ) {
+            return null
+        }
         // A byte-counter reset with packet rates surviving must not
         // show a half-invented speed: both directions null together.
         val bytesOk = downBytes != null && upBytes != null

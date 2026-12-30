@@ -451,6 +451,7 @@ class ParsersTest {
             listOf(
                 "/html/status/wlaninfo.asp",
                 "/html/status/ethinfo.asp",
+                "/html/status/waninfo.asp",
             ),
             TrafficCounters.staticCandidates,
         )
