@@ -1737,6 +1737,13 @@ class RouterClient(
                 wanFromFields(props)?.let { extras += it }
             }
             for (record in Parsers.jsRecords(body)) {
+                // LAN host info is not WAN data; its ipaddr must never
+                // be mislabelled as the WAN IP.
+                if (record.constructor.contains("LanHost", true) ||
+                    record.constructor.contains("dhcpmain", true)
+                ) {
+                    continue
+                }
                 wanFromFields(record.fields)?.let { extras += it }
             }
             val vars = Parsers.varAssignments(body)
