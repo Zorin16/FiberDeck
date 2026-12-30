@@ -518,3 +518,10 @@ logs in as telecomadmin but feature-detects anyway.
   token-endpoint 404 / token-less page submits without token fields.
   Exactly one credential attempt per Connect tap in every mode.
   Login still unconfirmed until user retest of v1.0.3.
+- v1.0.3 retest: rejected, detail proved cookie-rid path NOT taken
+  (no markers found in fetched page/scripts; token-less form
+  fallback). v1.0.4 broadens the hunt (redirect/frameset
+  following, candidate paths, 8 prioritized scripts with
+  correct relative resolution, marker variants, nonce
+  endpoint) and adds copyable redacted login diagnostics.
+  Login still unconfirmed until v1.0.4 retest.

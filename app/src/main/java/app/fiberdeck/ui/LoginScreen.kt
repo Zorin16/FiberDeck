@@ -45,6 +45,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -127,6 +129,22 @@ fun LoginScreen(
         }
 
         ErrorBanner(state.error, onDismissError)
+        if (state.error != null && state.loginDiagnostics != null) {
+            val clipboard = LocalClipboardManager.current
+            var copied by rememberSaveable { mutableStateOf(false) }
+            TextButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString(state.loginDiagnostics))
+                    copied = true
+                },
+                modifier = Modifier.align(Alignment.End),
+            ) {
+                Text(
+                    if (copied) "Diagnostics copied — paste them in chat"
+                    else "Copy login diagnostics",
+                )
+            }
+        }
         if (state.error != null) Spacer(Modifier.height(16.dp))
 
         OutlinedTextField(

@@ -141,6 +141,7 @@ data class UiState(
     val refreshing: Boolean = false,
     val snapshot: RouterSnapshot? = null,
     val error: String? = null,
+    val loginDiagnostics: String? = null,
     val host: String = Gateway.DEFAULT_HOST,
     val username: String = "telecomadmin",
     val hasSavedProfile: Boolean = false,
@@ -257,7 +258,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectTab(tab: MainTab) = _state.update { it.copy(tab = tab) }
 
-    fun clearError() = _state.update { it.copy(error = null) }
+    fun clearError() = _state.update { it.copy(error = null, loginDiagnostics = null) }
 
     fun connect(host: String, username: String, password: String, remember: Boolean) {
         val profile = RouterProfile(
@@ -272,7 +273,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun connect(profile: RouterProfile, remember: Boolean, automatic: Boolean) {
         if (_state.value.connecting) return
-        _state.update { it.copy(connecting = true, error = null) }
+        _state.update { it.copy(connecting = true, error = null, loginDiagnostics = null) }
         viewModelScope.launch {
             val newClient = RouterClient(profile.host, profile.username, profile.password)
             try {
@@ -308,6 +309,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                         connecting = false,
                         screen = UiState.Screen.LOGIN,
                         error = friendlyError(e, automatic),
+                        loginDiagnostics = e.diagnostics,
                     )
                 }
             } catch (e: Exception) {

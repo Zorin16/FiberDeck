@@ -117,6 +117,13 @@ data class RouterSnapshot(
 /** Typed failures so the UI can say exactly what went wrong. */
 sealed class RouterException(message: String) : Exception(message) {
     /**
+     * Copyable login diagnostics (paths/codes/markers/mode only —
+     * never credentials, cookies, nonce or hashes), attached by
+     * RouterClient when a login attempt fails.
+     */
+    var diagnostics: String? = null
+
+    /**
      * Gateway did not answer. [stage] names the step that failed
      * ("login page load", "token", "login submit", …) and [kind] the
      * failure shape ("timed out", "connection reset", "HTTP 404", …) so

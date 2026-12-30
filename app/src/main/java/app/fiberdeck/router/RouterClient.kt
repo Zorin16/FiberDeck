@@ -74,7 +74,14 @@ class RouterClient(
         withContext(Dispatchers.IO) { loginLocked() }
     }
 
+    /** Attaches copyable diagnostics to a login failure, then throws it. */
+    private fun fail(e: RouterException, diag: LoginDiagnostics): Nothing {
+        e.diagnostics = diag.render()
+        throw e
+    }
+
     internal fun loginLocked() {
+        val diag = LoginDiagnostics()
         // Fresh connection so token + login share one socket.
         http.close()
         http.clearCookies()
@@ -85,12 +92,34 @@ class RouterClient(
         // every pre-login request is sequential, Connection: close,
         // short-timeout, and failure simply falls back to the
         // documented defaults — the one credential attempt still runs.
-        val (scheme, loginPagePath) = detectLoginScheme()
+        var (scheme, loginPagePath) = detectLoginScheme(diag)
         // Detection used throwaway connections; token + login get a
         // fresh socket of their own (token may be connection-bound).
         http.close()
+        if (scheme.mode == LoginMode.COOKIE_RID && scheme.embeddedNonce == null) {
+            // Nonce lives behind an endpoint the page references:
+            // fetch it (non-credential). Failure downgrades to the
+            // best-known form submit, still exactly one attempt.
+            val nonce = scheme.noncePath?.let { fetchNonce(it, loginPagePath, diag) }
+            if (nonce != null) {
+                scheme = scheme.copy(embeddedNonce = nonce)
+            } else {
+                diag.note("nonce unavailable; falling back to form submit")
+                scheme = scheme.copy(mode = LoginMode.NO_TOKEN_FORM)
+            }
+            http.close()
+        }
+        diag.mode(
+            scheme.mode,
+            when (scheme.mode) {
+                LoginMode.COOKIE_RID -> "old-panel cookie login"
+                LoginMode.TOKEN_FORM -> "token form"
+                LoginMode.NO_TOKEN_FORM ->
+                    "no token mechanism detected, submitted without token"
+            },
+        )
         if (scheme.mode == LoginMode.COOKIE_RID) {
-            loginCookieRid(scheme, loginPagePath)
+            loginCookieRid(scheme, loginPagePath, diag)
             return
         }
         // Stage 2: one-time token. Non-credential, so one retry after a
@@ -105,7 +134,7 @@ class RouterClient(
                 tokenDetail = "no token on login page, submitted without token"
                 null
             }
-            else -> fetchLoginToken(scheme, loginPagePath).also {
+            else -> fetchLoginToken(scheme, loginPagePath, diag).also {
                 if (it == null) {
                     tokenDetail = "token endpoint HTTP 404, submitted without token"
                 }
@@ -134,18 +163,22 @@ class RouterClient(
                 readTimeoutMs = 10_000,
             )
         } catch (e: IOException) {
-            throw RouterException.Unreachable(
-                host, e, stage = "login submit", kind = failureKind(e),
+            diag.submit("POST", scheme.loginPath, null, null, failureKind(e))
+            fail(
+                RouterException.Unreachable(
+                    host, e, stage = "login submit", kind = failureKind(e),
+                ),
+                diag,
             )
         }
-        finishLogin(response, tokenDetail)
+        finishLogin(response, tokenDetail, diag, "POST", scheme.loginPath)
     }
 
     /**
      * Old-panel login: set the rid cookie the page JS would set, then
      * navigate GET login.cgi exactly once (window.location.replace).
      */
-    private fun loginCookieRid(scheme: LoginScheme, loginPagePath: String) {
+    private fun loginCookieRid(scheme: LoginScheme, loginPagePath: String, diag: LoginDiagnostics) {
         http.setCookie("Cookie", scheme.ridCookieValue(username, password))
         if (loginPacingMs > 0) Thread.sleep(loginPacingMs)
         val response = try {
@@ -157,14 +190,30 @@ class RouterClient(
                 readTimeoutMs = 10_000,
             )
         } catch (e: IOException) {
-            throw RouterException.Unreachable(
-                host, e, stage = "login submit", kind = failureKind(e),
+            diag.submit("GET", scheme.loginPath, null, null, failureKind(e))
+            fail(
+                RouterException.Unreachable(
+                    host, e, stage = "login submit", kind = failureKind(e),
+                ),
+                diag,
             )
         }
-        finishLogin(response, "old-panel cookie login")
+        finishLogin(response, "old-panel cookie login", diag, "GET", scheme.loginPath)
     }
 
-    private fun finishLogin(response: HttpResponse, detail: String?) {
+    private fun finishLogin(
+        response: HttpResponse,
+        detail: String?,
+        diag: LoginDiagnostics,
+        method: String,
+        path: String,
+    ) {
+        diag.submit(
+            method, path, response.code, response.bodyBytes.size,
+            LoginDiagnostics.responseShape(
+                response.body, response.header("Location"),
+            ),
+        )
         val sid = http.cookieHeader()?.contains("sid=") == true
         val body = response.body
         val location = response.header("Location").orEmpty()
@@ -174,8 +223,8 @@ class RouterClient(
                 body.contains("<frameset", ignoreCase = true) ->
                 loggedIn = true
             else -> {
-                parseLockout(body)?.let { throw it }
-                throw RouterException.BadCredentials(detail)
+                parseLockout(body)?.let { fail(it, diag) }
+                fail(RouterException.BadCredentials(detail), diag)
             }
         }
     }
@@ -186,7 +235,7 @@ class RouterClient(
      * so the caller submits without token fields. Other failures
      * still name the token stage and never submit.
      */
-    private fun fetchLoginToken(scheme: LoginScheme, loginPagePath: String): String? {
+    private fun fetchLoginToken(scheme: LoginScheme, loginPagePath: String, diag: LoginDiagnostics): String? {
         var lastError: IOException? = null
         repeat(2) { attempt ->
             try {
@@ -201,11 +250,18 @@ class RouterClient(
                     retryOnStaleConnection = false,
                     readTimeoutMs = 8_000,
                 )
+                diag.fetch(
+                    scheme.tokenPath, tokenResponse.code,
+                    tokenResponse.bodyBytes.size,
+                )
                 if (tokenResponse.code == 404) return null
                 if (tokenResponse.code !in 200..299) {
-                    throw RouterException.Unreachable(
-                        host, stage = "token",
-                        kind = "HTTP ${tokenResponse.code}",
+                    fail(
+                        RouterException.Unreachable(
+                            host, stage = "token",
+                            kind = "HTTP ${tokenResponse.code}",
+                        ),
+                        diag,
                     )
                 }
                 val token = tokenResponse.body
@@ -221,66 +277,166 @@ class RouterClient(
                 if (attempt == 0 && retryDelayMs > 0) Thread.sleep(retryDelayMs)
             }
         }
-        throw RouterException.Unreachable(
-            host, lastError, stage = "token",
-            kind = lastError?.let { failureKind(it) },
+        diag.fetch(
+            scheme.tokenPath, null, null,
+            lastError?.let { failureKind(it) } ?: "failed",
+        )
+        fail(
+            RouterException.Unreachable(
+                host, lastError, stage = "token",
+                kind = lastError?.let { failureKind(it) },
+            ),
+            diag,
         )
     }
 
     /**
-     * Loads the login page (and at most a few of its scripts, strictly
-     * sequentially) to detect the password transform/fields for this
-     * firmware. Detection only — any failure falls back to the
-     * documented HG-series defaults and the single login attempt still
-     * proceeds with the browser-flow improvements that need no page
-     * (pre-login cookie, Referer, pacing, raw base64 padding).
+     * Hunts for the real login page and detects this firmware's login
+     * mechanism. v1.0.3 fetched only / and /login.asp, at most 3
+     * scripts in tag order, and required nonce + RndSecurityFormat +
+     * rid= all together — on the user's plain HG8245 it found none of
+     * that and fell back to a token-less form submit, which the
+     * router rejected. Now: follow redirects / meta refresh /
+     * frameset stubs, try evidence-based candidate paths, fetch up
+     * to 8 scripts (login/security names first, relative srcs
+     * resolved against the page directory), and record copyable
+     * diagnostics for every step. All requests are non-credential,
+     * sequential, Connection: close, short-timeout; any failure is
+     * non-fatal and the single credential attempt still proceeds
+     * with the best-known mode.
      */
-    private fun detectLoginScheme(): Pair<LoginScheme, String> {
-        fun fetchPage(path: String): HttpResponse? = runCatching {
-            http.request(
-                "GET", path,
-                headers = panelHeaders("/"),
-                retryOnStaleConnection = false,
-                closeAfterResponse = true,
-                readTimeoutMs = 6_000,
-            )
-        }.getOrNull()
-
-        var pagePath = "/"
-        var page = fetchPage("/")
-        if (page == null) {
-            // Non-credential request: one retry after a short delay.
-            if (retryDelayMs > 0) Thread.sleep(retryDelayMs)
-            page = fetchPage("/")
+    private fun detectLoginScheme(
+        diag: LoginDiagnostics,
+    ): Pair<LoginScheme, String> {
+        fun fetchPage(path: String, referer: String): HttpResponse? {
+            return try {
+                val response = http.request(
+                    "GET", path,
+                    headers = panelHeaders(referer),
+                    retryOnStaleConnection = false,
+                    closeAfterResponse = true,
+                    readTimeoutMs = 6_000,
+                )
+                diag.fetch(path, response.code, response.bodyBytes.size)
+                response
+            } catch (e: IOException) {
+                diag.fetch(path, null, null, failureKind(e))
+                null
+            }
         }
-        if (page == null || !LoginSchemeDetector.looksLikeLoginPage(page.body)) {
-            val alt = fetchPage("/login.asp")
-            if (alt != null && LoginSchemeDetector.looksLikeLoginPage(alt.body)) {
-                page = alt
-                pagePath = "/login.asp"
+
+        val visited = LinkedHashSet<String>()
+        val queue = ArrayDeque(listOf("/", "/login.asp", "/html/login.asp", "/index.asp"))
+        var page: HttpResponse? = null
+        var pagePath = "/"
+        var hops = 0
+        while (queue.isNotEmpty() && hops < 8) {
+            val path = queue.removeFirst()
+            if (!visited.add(path)) continue
+            hops++
+            val response = fetchPage(path, pagePath) ?: continue
+            if (response.code !in 200..399) continue
+            if (LoginSchemeDetector.looksLikeLoginPage(response.body) ||
+                LoginSchemeDetector.markersIn(response.body).isNotEmpty()
+            ) {
+                page = response
+                pagePath = path
+                break
+            }
+            // Stub page: queue where it sends the browser next.
+            val next = mutableListOf<String>()
+            response.header("Location")?.let { location ->
+                if (!location.contains("://")) {
+                    next += LoginSchemeDetector.resolvePath(location, path)
+                }
+            }
+            next += LoginSchemeDetector.embeddedLinks(response.body, path)
+            diag.note(
+                "stub at ${LoginDiagnostics.cleanPath(path)} -> " +
+                    if (next.isEmpty()) "no onward link"
+                    else next.joinToString(", ") { LoginDiagnostics.cleanPath(it) },
+            )
+            // Onward links go first; static candidates remain as backup.
+            for (candidate in next.asReversed()) queue.addFirst(candidate)
+            if (page == null) {
+                page = response
+                pagePath = path
             }
         }
         val html = page?.body.orEmpty()
-        if (!LoginSchemeDetector.looksLikeLoginPage(html)) {
+        diag.title(LoginDiagnostics.pageTitle(html))
+        diag.markers(pagePath, LoginSchemeDetector.markersIn(html))
+        if (!LoginSchemeDetector.looksLikeLoginPage(html) &&
+            LoginSchemeDetector.markersIn(html).isEmpty()
+        ) {
+            diag.note("no login page found; using documented defaults")
             return LoginScheme() to pagePath
         }
         val scripts = mutableListOf<String>()
-        for (src in LoginSchemeDetector.scriptSources(html).take(3)) {
-            val body = runCatching {
+        var consecutiveFailures = 0
+        for (src in LoginSchemeDetector.scriptSources(html, pagePath)) {
+            val response = try {
                 http.request(
                     "GET", src,
                     headers = panelHeaders(pagePath),
                     retryOnStaleConnection = false,
                     closeAfterResponse = true,
                     readTimeoutMs = 4_000,
-                ).body
-            }.getOrNull()
-            // A failed script means the old server is struggling;
-            // stop fetching more and go straight to the token.
-            if (body == null) break
-            scripts += body
+                )
+            } catch (e: IOException) {
+                diag.fetch(src, null, null, failureKind(e))
+                null
+            }
+            if (response == null || response.code !in 200..299) {
+                if (response != null) {
+                    diag.fetch(src, response.code, response.bodyBytes.size)
+                }
+                // One bad script is non-fatal; two in a row means the
+                // old server is struggling — stop and go to login.
+                if (++consecutiveFailures >= 2) break
+                continue
+            }
+            consecutiveFailures = 0
+            diag.fetch(src, response.code, response.bodyBytes.size)
+            diag.markers(src, LoginSchemeDetector.markersIn(response.body))
+            scripts += response.body
         }
         return LoginSchemeDetector.detect(html, scripts) to pagePath
+    }
+
+    /**
+     * Fetches the rid nonce from the endpoint the page JS references
+     * (non-credential GET). Returns the bare nonce value only; it is
+     * never recorded in diagnostics.
+     */
+    private fun fetchNonce(
+        path: String,
+        refererPath: String,
+        diag: LoginDiagnostics,
+    ): String? {
+        val response = try {
+            http.request(
+                "GET", path,
+                headers = panelHeaders(refererPath),
+                retryOnStaleConnection = false,
+                closeAfterResponse = true,
+                readTimeoutMs = 6_000,
+            )
+        } catch (e: IOException) {
+            diag.fetch(path, null, null, failureKind(e))
+            return null
+        }
+        diag.fetch(path, response.code, response.bodyBytes.size)
+        if (response.code !in 200..299) return null
+        val body = response.body
+            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+            .trim()
+        // Bare value, or a GetRandCnt() definition like the page's.
+        val nonce = Regex("""['"]([A-Za-z0-9+/=_-]{8,})['"]""")
+            .find(body)?.groupValues?.get(1)
+            ?: body.takeIf { it.matches(Regex("""[A-Za-z0-9+/=_-]{8,}""")) }
+        diag.note("nonce endpoint: ${if (nonce != null) "value received" else "no value"}")
+        return nonce
     }
 
     private fun parseLockout(body: String): RouterException.LockedOut? {

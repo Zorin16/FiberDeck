@@ -44,6 +44,8 @@ data class LoginScheme(
     val embeddedNonce: String? = null,
     /** Token value embedded in a hidden field, if the page carries one. */
     val embeddedToken: String? = null,
+    /** Endpoint the page JS fetches the rid nonce from, if not embedded. */
+    val noncePath: String? = null,
 ) {
     fun encodePassword(password: String): String = when (transform) {
         PasswordTransform.BASE64 ->
@@ -105,21 +107,89 @@ data class LoginScheme(
  */
 object LoginSchemeDetector {
 
-    fun scriptSources(html: String): List<String> =
-        Regex("""<script[^>]+src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-            .findAll(html)
-            .map { it.groupValues[1] }
-            .filter { !it.startsWith("http://") && !it.startsWith("https://") }
-            .map { if (it.startsWith("/")) it else "/$it" }
-            .distinct()
-            .take(6)
-            .toList()
+    /** Known login-mechanism markers, for detection + diagnostics. */
+    val markerNames = listOf(
+        "GetRandCnt", "GetRandCount", "RndSecurityFormat", "rid=",
+        "txt_Username", "txt_Password", "hex_md5", "sha256",
+        "base64encode", "login.cgi",
+    )
 
-    fun looksLikeLoginPage(html: String): Boolean =
-        (html.contains("PassWord") || html.contains("txt_Password") ||
-            html.contains("txt_Username")) &&
-            (html.contains("login.cgi") || html.contains("GetRandCount") ||
-                html.contains("GetRandCnt"))
+    fun markersIn(text: String): List<String> =
+        markerNames.filter { text.contains(it, ignoreCase = true) }
+
+    /**
+     * Same-host scripts the page loads, resolved against the page's
+     * own directory (v1.0.3 wrongly rooted relative srcs, so scripts
+     * under /html/... 404ed), login/security-looking names first —
+     * the rid construction often lives in an external script that is
+     * not among the first few tags. Cap 8, fetched sequentially.
+     */
+    fun scriptSources(html: String, basePath: String = "/"): List<String> {
+        val priority = listOf(
+            "login", "security", "md5", "sha", "rand", "encrypt", "auth",
+        )
+        return Regex("""<script[^>]+src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .findAll(html)
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotEmpty() && !it.contains("://") }
+            .map { resolvePath(it, basePath) }
+            .distinct()
+            .sortedBy { path ->
+                val lower = path.lowercase()
+                priority.indexOfFirst { lower.contains(it) }
+                    .takeIf { it >= 0 } ?: priority.size
+            }
+            .take(8)
+            .toList()
+    }
+
+    /**
+     * Where a stub page sends the browser next: frame/iframe src,
+     * meta refresh, or a JS location redirect. Old panels often serve
+     * a frameset/redirect stub at / with the real login page behind it.
+     */
+    fun embeddedLinks(html: String, basePath: String = "/"): List<String> {
+        val raw = mutableListOf<String>()
+        Regex("""<(?:frame|iframe)[^>]+src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .findAll(html).forEach { raw += it.groupValues[1] }
+        Regex(
+            """<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["'][^"']*url\s*=\s*([^"';]+)""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(html).forEach { raw += it.groupValues[1] }
+        Regex(
+            """(?:location\.replace|location\.href\s*=|window\.location\s*=)\s*\(?\s*['"]([^'"]+)['"]""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(html).forEach { raw += it.groupValues[1] }
+        return raw.map { it.trim() }
+            .filter { it.isNotEmpty() && !it.contains("://") &&
+                !it.startsWith("javascript:", ignoreCase = true) }
+            .map { resolvePath(it, basePath) }
+            .distinct()
+    }
+
+    fun resolvePath(raw: String, basePath: String): String {
+        val path = raw.substringBefore('#').trim()
+        if (path.startsWith("/")) return path
+        var dir = basePath.substringBeforeLast('/', "")
+        var rest = path
+        while (rest.startsWith("../")) {
+            dir = dir.substringBeforeLast('/', "")
+            rest = rest.removePrefix("../")
+        }
+        rest = rest.removePrefix("./")
+        return if (dir.isEmpty()) "/$rest" else "$dir/$rest"
+    }
+
+    fun looksLikeLoginPage(html: String): Boolean {
+        val hasPassword = html.contains("PassWord") ||
+            html.contains("txt_Password") ||
+            Regex("""type\s*=\s*["']?password""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(html)
+        val hasLoginHint = html.contains("login.cgi", ignoreCase = true) ||
+            html.contains("GetRandCount") || html.contains("GetRandCnt") ||
+            html.contains("txt_Username") || html.contains("UserName")
+        return hasPassword && hasLoginHint
+    }
 
     fun detect(pageHtml: String, scriptBodies: List<String> = emptyList()): LoginScheme {
         val text = (listOf(pageHtml) + scriptBodies).joinToString("\n")
@@ -128,12 +198,17 @@ object LoginSchemeDetector {
             ?: Regex("""\bLanguage\s*=\s*['"]([a-zA-Z]+)['"]""")
                 .find(text)?.groupValues?.get(1)
             ?: "english"
-        val nonce = Regex(
-            """GetRandCnt\s*\(\s*\)\s*\{\s*return\s*['"]([^'"]+)['"]""",
-        ).find(text)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+        val nonce = embeddedNonce(text)
+        val noncePath = nonceEndpoint(text)
+        // Looser than v1.0.3 (which required nonce + RndSecurityFormat
+        // + rid= all present and missed this firmware): a nonce source
+        // plus any rid-construction hint, in page or any fetched
+        // script, is enough. Marker names vary by firmware build.
+        val ridHint = text.contains("rid=", ignoreCase = true) ||
+            text.contains("RndSecurityFormat", ignoreCase = true)
         val mode = when {
-            nonce != null && text.contains("RndSecurityFormat") &&
-                text.contains("rid=") -> LoginMode.COOKIE_RID
+            (nonce != null || noncePath != null) && ridHint ->
+                LoginMode.COOKIE_RID
             text.contains("GetRandCount") -> LoginMode.TOKEN_FORM
             else -> LoginMode.NO_TOKEN_FORM
         }
@@ -155,7 +230,41 @@ object LoginSchemeDetector {
             mode = mode,
             embeddedNonce = nonce,
             embeddedToken = embeddedToken(text),
+            noncePath = noncePath,
         )
+    }
+
+    /**
+     * Nonce literal variants across old-panel builds: the documented
+     * `GetRandCnt() { return '…' }`, a `RandCnt = '…'` assignment, or
+     * a hidden rand/nonce input. Values are never logged.
+     */
+    private fun embeddedNonce(text: String): String? {
+        Regex(
+            """GetRandC(?:nt|ount)\s*\(\s*\)\s*\{[^}]{0,80}?return\s*['"]([^'"]+)['"]""",
+            RegexOption.IGNORE_CASE,
+        ).find(text)?.groupValues?.get(1)?.trim()
+            ?.takeIf { it.length >= 8 }?.let { return it }
+        Regex(
+            """\b(?:RandCnt|RandCount|Nonce)\s*=\s*['"]([A-Za-z0-9+/=_-]{8,})['"]""",
+        ).find(text)?.groupValues?.get(1)?.let { return it }
+        return Regex(
+            """<input[^>]+(?:name|id)\s*=\s*["'][^"']*(?:rand|nonce)[^"']*["'][^>]*>""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(text).mapNotNull { tag ->
+            Regex("""value\s*=\s*["']([^"']+)["']""")
+                .find(tag.value)?.groupValues?.get(1)?.trim()
+        }.firstOrNull { it.length >= 8 && !it.contains('<') }
+    }
+
+    /** Endpoint the page JS fetches the nonce from, if it references one. */
+    private fun nonceEndpoint(text: String): String? {
+        val raw = Regex(
+            """['"]([^'"]*GetRandC(?:nt|ount)[^'"]*\.asp[^'"]*)['"]""",
+            RegexOption.IGNORE_CASE,
+        ).find(text)?.groupValues?.get(1) ?: return null
+        val path = raw.substringBefore('?').trim()
+        return if (path.startsWith("/")) path else "/$path"
     }
 
     private fun detectTransform(text: String): PasswordTransform {

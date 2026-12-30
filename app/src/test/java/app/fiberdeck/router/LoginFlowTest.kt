@@ -113,7 +113,7 @@ class LoginFlowTest {
     }
 
     @Test
-    fun `script failure is non-fatal and stops further script fetches`() {
+    fun `script failure is non-fatal and later scripts still load`() {
         val transport = FakeTransport { req, fake ->
             when {
                 req.path == "/" -> response(loginPage)
@@ -130,7 +130,12 @@ class LoginFlowTest {
         c.loginLocked()
         assertTrue(c.loggedIn)
         val scriptGets = transport.requests.filter { it.path.startsWith("/js/") }
-        assertEquals(listOf("/js/a.js"), scriptGets.map { it.path })
+        // v1.0.4: one failed script no longer hides the rest — the rid
+        // construction may live in any of them.
+        assertEquals(
+            listOf("/js/a.js", "/js/b.js", "/js/c.js", "/js/d.js"),
+            scriptGets.map { it.path },
+        )
     }
 
     @Test
@@ -160,9 +165,9 @@ class LoginFlowTest {
             1,
             transport.requests.count { it.path.contains("login.cgi") },
         )
-        // At most 3 scripts, sequentially, close-after-response.
+        // Scripts sequentially, close-after-response (cap is 8 since v1.0.4).
         val scriptGets = transport.requests.filter { it.path.startsWith("/js/") }
-        assertEquals(3, scriptGets.size)
+        assertEquals(4, scriptGets.size)
         assertTrue(scriptGets.all { it.closeAfterResponse })
     }
 
@@ -365,6 +370,179 @@ class LoginFlowTest {
         assertEquals(
             "connection refused",
             failureKind(java.net.ConnectException()),
+        )
+    }
+
+    @Test
+    fun `frameset stub leads to real login page with external rid script`() {
+        val stub = """
+            <html><head><title>HG8245</title></head>
+            <frameset><frame src="html/login.asp"></frameset></html>
+        """.trimIndent()
+        val realPage = """
+            <html><head><title>Login</title></head>
+            <input id="txt_Username"><input id="txt_Password" type="password">
+            <script src="../js/login.js"></script>
+            <script>function GetRandCnt() { return 'aabbccdd11223344' }</script>
+            </html>
+        """.trimIndent()
+        val ridScript = """
+            function SubmitForm() {
+                var cnt = GetRandCnt();
+                document.cookie = "Cookie=rid=" + RndSecurityFormat(cnt)
+                    + RndSecurityFormat(Username.value + cnt)
+                    + ":Language:english:id=-1;path=/";
+                window.location.replace('/login.cgi');
+            }
+        """.trimIndent()
+        val transport = FakeTransport { req, fake ->
+            when (req.path) {
+                "/" -> response(stub)
+                "/html/login.asp" -> response(realPage)
+                "/js/login.js" -> response(ridScript)
+                "/login.cgi" -> {
+                    fake.setCookie("Cookie", "sid=abc:Language:english:id=1")
+                    response("<frameset></frameset>")
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        assertEquals(
+            1,
+            transport.requests.count { it.path.contains("login.cgi") },
+        )
+        assertEquals(
+            0,
+            transport.requests.count { it.path.contains("GetRandCount") },
+        )
+    }
+
+    @Test
+    fun `nonce in fifth script still triggers cookie rid mode`() {
+        val page = """
+            <html><input id="txt_Username"><input id="txt_Password">
+            <script src="/js/1.js"></script><script src="/js/2.js"></script>
+            <script src="/js/3.js"></script><script src="/js/4.js"></script>
+            <script src="/js/5.js"></script>
+            <script>document.cookie = "Cookie=rid=" + RndSecurityFormat(cnt);</script>
+            </html>
+        """.trimIndent()
+        val transport = FakeTransport { req, fake ->
+            when {
+                req.path == "/" -> response(page)
+                req.path == "/js/5.js" ->
+                    response("function GetRandCnt(){return 'deadbeefcafebabe'}")
+                req.path.startsWith("/js/") -> response("// plain")
+                req.path.contains("login.cgi") -> {
+                    fake.setCookie("Cookie", "sid=abc")
+                    response("<frameset></frameset>")
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        val submits = transport.requests.filter { it.path.contains("login.cgi") }
+        assertEquals(1, submits.size)
+        assertEquals("GET", submits.single().method)
+        assertTrue(submits.single().cookieAtSend!!.contains("rid="))
+    }
+
+    @Test
+    fun `marker variants nonce assignment plus rid without RndSecurityFormat`() {
+        val page = """
+            <html><input id="txt_Username"><input id="txt_Password">
+            <script>
+            var RandCnt = '0123456789abcdef';
+            function go() {
+                document.cookie = "Cookie=rid=" + sha256(RandCnt)
+                    + ":Language:english:id=-1";
+                location.href = '/login.cgi';
+            }
+            </script></html>
+        """.trimIndent()
+        val scheme = LoginSchemeDetector.detect(page)
+        assertEquals(LoginMode.COOKIE_RID, scheme.mode)
+        assertEquals("0123456789abcdef", scheme.embeddedNonce)
+    }
+
+    @Test
+    fun `meta refresh and redirect location are followed`() {
+        val stub = """
+            <html><head><meta http-equiv="refresh" content="0; url=/login.asp"></head></html>
+        """.trimIndent()
+        assertEquals(
+            listOf("/login.asp"),
+            LoginSchemeDetector.embeddedLinks(stub, "/"),
+        )
+        val transport = FakeTransport { req, fake ->
+            when (req.path) {
+                "/" -> HttpResponse(
+                    302, mapOf("Location" to listOf("/login.asp")),
+                    ByteArray(0),
+                )
+                "/login.asp" -> response(
+                    "<html><form action='login.cgi'>" +
+                        "<input name='UserName'><input name='PassWord'></form></html>",
+                )
+                "/login.cgi" -> {
+                    fake.setCookie("Cookie", "sid=abc")
+                    response("index.asp")
+                }
+                else -> response("", 404)
+            }
+        }
+        val c = client(transport)
+        c.loginLocked()
+        assertTrue(c.loggedIn)
+        assertEquals(
+            1,
+            transport.requests.count { it.path.contains("login.cgi") },
+        )
+    }
+
+    @Test
+    fun `rejected login diagnostics are decisive and redacted`() {
+        val page = """
+            <html><head><title>HG8245 Login</title></head>
+            <input id="txt_Username"><input id="txt_Password">
+            <script src="/js/login.js"></script>
+            <script>function GetRandCnt() { return 'supersecretnonce99' }</script>
+            </html>
+        """.trimIndent()
+        val transport = FakeTransport { req, _ ->
+            when {
+                req.path == "/" -> response(page)
+                req.path == "/js/login.js" -> response(
+                    "document.cookie='Cookie=rid='+RndSecurityFormat(cnt);",
+                )
+                req.path.contains("login.cgi") -> response(page) // rejected
+                else -> response("", 404)
+            }
+        }
+        try {
+            client(transport).loginLocked()
+            fail("expected BadCredentials")
+        } catch (e: RouterException.BadCredentials) {
+            val diag = e.diagnostics!!
+            assertTrue(diag.contains("fetch / -> HTTP 200"))
+            assertTrue(diag.contains("page title: HG8245 Login"))
+            assertTrue(diag.contains("GetRandCnt"))
+            assertTrue(diag.contains("chosen mode: COOKIE_RID"))
+            assertTrue(diag.contains("submit GET /login.cgi"))
+            // Redaction: no username, password, nonce, or hashes.
+            assertTrue(!diag.contains("telecomadmin"))
+            assertTrue(!diag.contains("secret"))
+            assertTrue(!diag.contains("supersecretnonce99"))
+            assertTrue(!Regex("[0-9a-f]{32,}").containsMatchIn(diag))
+        }
+        assertEquals(
+            1,
+            transport.requests.count { it.path.contains("login.cgi") },
         )
     }
 }

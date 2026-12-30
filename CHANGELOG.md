@@ -4,6 +4,26 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.0.4] — 2026-12-30
+
+v1.0.3 on-device result: login still rejected, and the error detail
+proved the cookie-rid path was never taken — detection found no
+nonce/rid markers in what it fetched and fell back to a token-less
+form submit. Audit found why it could miss: only `/` and
+`/login.asp` were fetched (no redirect/frameset following), at most
+3 scripts in tag order with relative srcs wrongly rooted, and
+cookie-rid mode required nonce + `RndSecurityFormat` + `rid=` all
+together. v1.0.4 follows redirects/meta-refresh/frameset stubs to
+the real login page, tries candidate login paths, fetches up to 8
+scripts (login/security names first, srcs resolved against the page
+directory), accepts marker variants (nonce assignment/hidden field/
+nonce endpoint, rid hint in any fetched script), and adds a
+"Copy login diagnostics" button on the login error: fetched paths,
+HTTP codes, byte sizes, page title, markers found, chosen mode and
+submit shape — never username, password, cookies, nonce or hashes.
+Still exactly one credential attempt per tap. Router login remains
+to be confirmed on device.
+
 ## [1.0.3] — 2026-12-30
 
 Decisive on-device evidence from v1.0.2: the token endpoint
