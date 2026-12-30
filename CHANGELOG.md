@@ -4,6 +4,17 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.0.1] — 2026-12-30
+
+Login fix after the first on-device test: the plain HG8245 rejected
+correct credentials (the same ones that work in the browser panel)
+because the app skipped the browser's opening steps. FiberDeck now
+loads the panel login page first, reads how its own JavaScript
+transforms the password, carries the pre-login cookie on the login
+submit, and paces the token submit like the browser flow — still
+exactly one login attempt per tap, never auto-retried. Router login
+remains to be re-confirmed on device.
+
 ## [1.0.0] — 2026-12-30
 
 First release. Made by Zayn Stark.

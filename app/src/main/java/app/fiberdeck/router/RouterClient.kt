@@ -1,9 +1,7 @@
 package app.fiberdeck.router
 
-import android.util.Base64
 import app.fiberdeck.router.Parsers.find
 import java.io.IOException
-import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -80,10 +78,20 @@ class RouterClient(
         http.clearCookies()
         loggedIn = false
         try {
+            // Replicate the browser sequence, which v1.0.0 skipped: load
+            // the login page first (unauthenticated), read how its own JS
+            // transforms the password, then fetch the one-time token and
+            // submit exactly once with that scheme. The plain HG8245
+            // rejected the bare token+POST flow even with correct
+            // credentials that work in the browser.
+            val (scheme, loginPagePath) = detectLoginScheme()
             val tokenResponse = http.request(
                 method = "POST",
-                path = "/asp/GetRandCount.asp",
-                headers = panelHeaders(refererPath = "/"),
+                path = scheme.tokenPath,
+                headers = panelHeaders(refererPath = loginPagePath) + mapOf(
+                    "Content-Type" to "application/x-www-form-urlencoded",
+                    "X-Requested-With" to "XMLHttpRequest",
+                ),
                 body = ByteArray(0),
                 retryOnStaleConnection = false,
             )
@@ -93,28 +101,31 @@ class RouterClient(
             if (token.isEmpty() || token.contains('<')) {
                 throw RouterException.NotARouterPanel(host)
             }
-            val form = listOf(
-                "UserName" to username,
-                "PassWord" to Base64.encodeToString(
-                    password.toByteArray(Charsets.UTF_8), Base64.NO_WRAP,
-                ),
-                "Language" to "english",
-                "x.X_HW_Token" to token,
-            ).joinToString("&") { (k, v) ->
-                "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+            // Captured browser logins carry the pre-login cookie only on
+            // the login POST, not on the token fetch.
+            if (scheme.preLoginCookie &&
+                http.cookieHeader()?.contains("sid=") != true
+            ) {
+                http.setCookie("Cookie", scheme.preLoginCookieValue())
             }
+            // Old panels need a beat between token issue and submit;
+            // scripts that rush this get silently rejected.
+            Thread.sleep(700)
             val response = http.request(
                 method = "POST",
-                path = "/login.cgi",
-                headers = panelHeaders(refererPath = "/") +
+                path = scheme.loginPath,
+                headers = panelHeaders(refererPath = loginPagePath) +
                     ("Content-Type" to "application/x-www-form-urlencoded"),
-                body = form.toByteArray(Charsets.UTF_8),
+                body = scheme.formBody(username, password, token)
+                    .toByteArray(Charsets.UTF_8),
                 retryOnStaleConnection = false,
             )
             val sid = http.cookieHeader()?.contains("sid=") == true
             val body = response.body
+            val location = response.header("Location").orEmpty()
             when {
-                sid || body.contains("index.asp") -> loggedIn = true
+                sid || body.contains("index.asp") ||
+                    location.contains("index.asp") -> loggedIn = true
                 else -> {
                     parseLockout(body)?.let { throw it }
                     throw RouterException.BadCredentials()
@@ -125,6 +136,38 @@ class RouterClient(
         } catch (e: IOException) {
             throw RouterException.Unreachable(host, e)
         }
+    }
+
+    /**
+     * Loads the login page (and its same-host scripts) to detect the
+     * password transform/fields for this firmware. Detection only — a
+     * page that cannot be read falls back to the documented HG-series
+     * defaults and the single login attempt still proceeds.
+     */
+    private fun detectLoginScheme(): Pair<LoginScheme, String> {
+        var pagePath = "/"
+        var page = runCatching {
+            http.request("GET", "/", headers = panelHeaders("/"))
+        }.getOrNull()
+        if (page == null || !LoginSchemeDetector.looksLikeLoginPage(page.body)) {
+            val alt = runCatching {
+                http.request("GET", "/login.asp", headers = panelHeaders("/"))
+            }.getOrNull()
+            if (alt != null && LoginSchemeDetector.looksLikeLoginPage(alt.body)) {
+                page = alt
+                pagePath = "/login.asp"
+            }
+        }
+        val html = page?.body.orEmpty()
+        if (!LoginSchemeDetector.looksLikeLoginPage(html)) {
+            return LoginScheme() to pagePath
+        }
+        val scripts = LoginSchemeDetector.scriptSources(html).mapNotNull { src ->
+            runCatching {
+                http.request("GET", src, headers = panelHeaders(pagePath)).body
+            }.getOrNull()
+        }
+        return LoginSchemeDetector.detect(html, scripts) to pagePath
     }
 
     private fun parseLockout(body: String): RouterException.LockedOut? {

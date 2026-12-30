@@ -39,7 +39,14 @@ inventing values.
   cookie; exact suffix MEDIUM).
 - Some captures send a pre-login `Cookie=body:Language:<lang>:id=-1` on the
   login POST only (MEDIUM, one capture); minimal scripts send none and
-  succeed. FiberDeck sends none initially.
+  succeed on newer firmware. **On-device evidence 2026-12-30:** the plain
+  HG8245 rejected FiberDeck v1.0.0's bare token+POST flow (no login-page
+  load, no pre-login cookie) with credentials that work in the browser.
+  Since v1.0.1 FiberDeck replicates the browser sequence: GET the login
+  page, detect the password transform/fields from its JS
+  (`LoginSchemeDetector`), token POST with XHR headers, pre-login cookie
+  on the login POST only, ~0.7 s pacing before submit, base64 padding
+  left unescaped in the form body. Retest pending.
 - `Origin`/`Referer` browser headers are not universally required (HIGH);
   FiberDeck sends them as harmless insurance for the old panel.
 - Write-operation CSRF token is a *different* token (`GetRandToken.asp`,
