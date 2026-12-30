@@ -154,17 +154,21 @@ class RouterClient(
      * failed login, never as an empty dashboard.
      */
     internal fun loginLocked() {
+        // Lockout safety (v2.1.0): exactly ONE credential attempt.
+        // A failed verify is reported, never silently retried — the
+        // v2.0.0 silent re-login burned a second attempt per Connect.
+        // Mid-session expiry callers invoke loginLocked() once, which
+        // is their single re-login.
         loginAttemptLocked()
         if (verifySessionLocked()) return
-        recordSession("verify failed after login; one silent re-login")
-        loginAttemptLocked()
-        if (verifySessionLocked()) return
-        recordSession("verify failed after re-login; login rejected")
+        recordSession("verify failed after login; no retry (lockout safety)")
         loggedIn = false
         val e = RouterException.BadCredentials(
-            "session not verified on status pages",
+            "session not verified on status pages — if the browser " +
+                "panel is logged in, log out there first (one admin " +
+                "session at a time), then Connect once",
         )
-        e.diagnostics = lastLoginDiagnostics
+        e.diagnostics = fullDiagnostics()
         throw e
     }
 
@@ -1292,7 +1296,7 @@ class RouterClient(
         else sessionLog.forEach { appendLine(it) }
         appendLine("--- panel requests (path/status/bytes/cookie names) ---")
         if (requestLog.isEmpty()) appendLine("none yet")
-        else requestLog.forEach { appendLine(it) }
+        else requestLog.takeLast(60).forEach { appendLine(it) }
         appendLine(lastLoginDiagnostics ?: "FiberDeck login diagnostics: none yet")
         appendLine("--- feature page probes ---")
         if (probeLog.isEmpty()) {

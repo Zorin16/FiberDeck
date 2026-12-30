@@ -4,6 +4,24 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [2.1.0] — 2026-12-30
+
+Login regression deep audit (browser login works with the same
+password; app v2.0.0 session-not-verified, status pages 404/47).
+Git diff v1.4.0..HEAD: LoginScheme.kt zero diff (cookie-tid MD5
+chain, hex case, cnt, Language, cookie format unchanged),
+RouterHttp only cookieNames() added, CredentialStore only page
+cache added, login attempt code unchanged except the v2.0.0
+verify wrapper. So no login-code regression; likely single
+admin session held by the browser panel / lockout counter.
+Fixes: (1) exactly ONE credential attempt per Connect — v2.0.0
+silent re-login removed (lockout safety), verify failure reports
+with a log-out-of-browser hint; mid-session expiry still gets
+its one re-login via loginLocked; (2) failed-connect diagnostics
+(request log + session transitions, newest 60 requests) retained
+in the uploaded report instead of "none yet". Golden cookie
+construction test already covers the JS recipe.
+
 ## [2.0.0] — 2026-12-30
 
 Session verification fix, from v1.9.0 live log evidence (Login OK,

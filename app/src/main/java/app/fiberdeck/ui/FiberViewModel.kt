@@ -251,6 +251,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
     private var backgroundedAtMillis: Long? = null
     private var trafficResumePending: Boolean = false
     private var client: RouterClient? = null
+    private var lastFailedDiagnostics: String? = null
     private var activeProfile: RouterProfile? = null
     private var messageCounter = 0L
 
@@ -363,6 +364,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                     LogFeature.LOGIN, false, "connect",
                     friendlyError(e, automatic),
                 )
+                lastFailedDiagnostics = newClient.fullDiagnostics()
                 newClient.close()
                 _state.update {
                     it.copy(
@@ -815,7 +817,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
     /** Full redacted report: health + diagnostics + action log. */
     fun currentReport(): String = ActionLogLogic.report(
         appVersion = BuildConfig.VERSION_NAME,
-        diagnostics = client?.fullDiagnostics(),
+        diagnostics = client?.fullDiagnostics() ?: lastFailedDiagnostics,
         entries = _state.value.actionLog,
     )
 

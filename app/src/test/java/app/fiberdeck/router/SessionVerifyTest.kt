@@ -72,7 +72,7 @@ class SessionVerifyTest {
     )
 
     @Test
-    fun `404-47 on deviceinfo triggers one re-login then verifies`() {
+    fun `404-47 on deviceinfo fails with exactly one attempt`() {
         var logins = 0
         val t = FakeTransport { path, _, fake ->
             when {
@@ -84,15 +84,18 @@ class SessionVerifyTest {
                     response("<frameset><frame src=\"/index.asp\"></frameset>")
                 }
                 path == "/html/status/deviceinfo.asp" ->
-                    if (logins < 2) response(notFound47, 404)
-                    else response(deviceInfo)
+                    response(notFound47, 404)
                 else -> response("", 404)
             }
         }
         val c = client(t)
-        c.loginLocked()
-        assertTrue(c.loggedIn)
-        assertEquals(2, logins)
+        try {
+            c.loginLocked()
+            fail("expected BadCredentials")
+        } catch (_: RouterException.BadCredentials) {
+        }
+        assertFalse(c.loggedIn)
+        assertEquals(1, logins)
         // Session cookie persisted on the verify fetch.
         val verifyIdx = t.paths.lastIndexOf("/html/status/deviceinfo.asp")
         assertTrue(t.cookiesAtSend[verifyIdx]!!.contains("tid="))
@@ -103,7 +106,7 @@ class SessionVerifyTest {
     }
 
     @Test
-    fun `persistent 404-47 fails login honestly after one re-login`() {
+    fun `persistent 404-47 fails login honestly with one attempt`() {
         var logins = 0
         val t = FakeTransport { path, _, fake ->
             when {
@@ -126,7 +129,7 @@ class SessionVerifyTest {
             // expected
         }
         assertFalse(c.loggedIn)
-        assertEquals(2, logins)
+        assertEquals(1, logins)
     }
 
     @Test

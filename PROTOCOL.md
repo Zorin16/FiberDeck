@@ -16,6 +16,13 @@ inventing values.
 
 ## 1. Login
 
+v2.1.0 audit: login/cookie code byte-identical to v1.4.0
+(LoginScheme zero diff). One admin session at a time — a browser
+panel session can block the app; exactly one credential attempt
+per Connect, no silent retry.
+
+
+
 ### Token + login sequence — HIGH (general scheme)
 
 1. `POST /asp/GetRandCount.asp`, empty body → one-time token as plain text,
