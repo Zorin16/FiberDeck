@@ -31,10 +31,27 @@ class SettingsStore(context: Context) {
         get() = prefs.getLong(KEY_LAST_OTA_CHECK, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_OTA_CHECK, value).apply()
 
+    /** Auto-send redacted logs to Muse (user-requested, default on). */
+    var autoSendLogs: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_SEND_LOGS, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_SEND_LOGS, value).apply()
+
+    var lastLogSentMillis: Long
+        get() = prefs.getLong(KEY_LAST_LOG_SENT, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_LOG_SENT, value).apply()
+
+    /** Retry queue flag: a report is waiting for internet. */
+    var logUploadPending: Boolean
+        get() = prefs.getBoolean(KEY_LOG_PENDING, false)
+        set(value) = prefs.edit().putBoolean(KEY_LOG_PENDING, value).apply()
+
     companion object {
         private const val PREFS = "fiberdeck_settings"
         private const val KEY_THEME = "theme_mode"
         private const val KEY_APP_LOCK = "app_lock_enabled"
         private const val KEY_LAST_OTA_CHECK = "last_ota_check_millis"
+        private const val KEY_AUTO_SEND_LOGS = "auto_send_logs"
+        private const val KEY_LAST_LOG_SENT = "last_log_sent_millis"
+        private const val KEY_LOG_PENDING = "log_upload_pending"
     }
 }

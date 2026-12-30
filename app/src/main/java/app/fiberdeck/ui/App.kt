@@ -148,6 +148,7 @@ private fun MainContent(state: UiState, viewModel: FiberViewModel) {
                 },
                 onPrepareDiagnostics = viewModel::prepareFullDiagnostics,
                 onClearActionLog = viewModel::clearActionLog,
+                onAutoSendLogs = viewModel::setAutoSendLogs,
                 onCheckUpdates = { viewModel.checkForUpdates(manual = true) },
                 onDownloadUpdate = viewModel::downloadUpdate,
                 onInstallUpdate = viewModel::installUpdate,

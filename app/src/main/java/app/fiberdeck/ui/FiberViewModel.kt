@@ -9,6 +9,7 @@ import app.fiberdeck.data.ActionLogLogic
 import app.fiberdeck.data.ActionLogStore
 import app.fiberdeck.data.AppLock
 import app.fiberdeck.data.LogFeature
+import app.fiberdeck.data.LogUploader
 import app.fiberdeck.data.AppSchedule
 import app.fiberdeck.data.CredentialStore
 import app.fiberdeck.data.OtaCheckResult
@@ -149,6 +150,8 @@ data class UiState(
     val loginDiagnostics: String? = null,
     val fullDiagnostics: String? = null,
     val actionLog: List<ActionLogEntry> = emptyList(),
+    val autoSendLogs: Boolean = true,
+    val lastLogSentMillis: Long = 0L,
     val host: String = Gateway.DEFAULT_HOST,
     val username: String = "telecomadmin",
     val hasSavedProfile: Boolean = false,
@@ -211,6 +214,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
     private var trafficJob: kotlinx.coroutines.Job? = null
     private var speedJob: kotlinx.coroutines.Job? = null
     private var pingJob: kotlinx.coroutines.Job? = null
+    private var logUploadJob: kotlinx.coroutines.Job? = null
     /** Pages known to carry counters; null = not probed, empty = none. */
     private var counterPages: List<String>? = null
     private var previousCounters: Map<String, TrafficCounter> = emptyMap()
@@ -248,6 +252,8 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 locked = settingsStore.appLockEnabled,
                 usageSamples = usageStore.samples(),
                 actionLog = actionLogStore.entries(),
+                autoSendLogs = settingsStore.autoSendLogs,
+                lastLogSentMillis = settingsStore.lastLogSentMillis,
             )
         }
         // Keep the opt-in jobs in sync with their stored settings.
@@ -695,6 +701,45 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         val entries = actionLogStore.record(feature, ok, stage, detail)
         _state.update { it.copy(actionLog = entries) }
         refreshDiagnostics()
+        scheduleLogUpload()
+    }
+
+    fun setAutoSendLogs(enabled: Boolean) {
+        settingsStore.autoSendLogs = enabled
+        _state.update { it.copy(autoSendLogs = enabled) }
+        if (enabled) scheduleLogUpload()
+    }
+
+    /**
+     * Debounced live-log upload (v1.7.0): 5 s after the last action,
+     * only on validated internet; offline/failed stays queued and
+     * retries on the next action, foreground, or background flush.
+     */
+    private fun scheduleLogUpload(immediate: Boolean = false) {
+        if (!settingsStore.autoSendLogs) return
+        logUploadJob?.cancel()
+        logUploadJob = viewModelScope.launch {
+            if (!immediate) kotlinx.coroutines.delay(5_000)
+            val app = getApplication<Application>()
+            if (!LogUploader.hasInternet(app)) {
+                settingsStore.logUploadPending = true
+                return@launch
+            }
+            val sent = kotlinx.coroutines.withContext(
+                kotlinx.coroutines.Dispatchers.IO,
+            ) { LogUploader.upload(currentReport()) }
+            if (sent) {
+                settingsStore.logUploadPending = false
+                settingsStore.lastLogSentMillis = System.currentTimeMillis()
+                _state.update {
+                    it.copy(
+                        lastLogSentMillis = settingsStore.lastLogSentMillis,
+                    )
+                }
+            } else {
+                settingsStore.logUploadPending = true
+            }
+        }
     }
 
     fun clearActionLog() {
@@ -1173,11 +1218,13 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
 
     fun appWentToBackground() {
         backgroundedAtMillis = System.currentTimeMillis()
+        scheduleLogUpload(immediate = true)
         // No background polling: live traffic stops with the UI.
         stopTrafficPolling()
     }
 
     fun appCameToForeground() {
+        if (settingsStore.logUploadPending) scheduleLogUpload()
         val backgroundedAt = backgroundedAtMillis
         backgroundedAtMillis = null
         if (!_state.value.appLockEnabled || _state.value.locked) return

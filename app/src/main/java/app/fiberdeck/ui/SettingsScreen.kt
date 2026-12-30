@@ -62,6 +62,7 @@ import app.fiberdeck.BuildConfig
 import app.fiberdeck.data.ActionLogLogic
 import app.fiberdeck.data.AppLock
 import app.fiberdeck.data.FeatureHealth
+import app.fiberdeck.data.LogUploadConfig
 import app.fiberdeck.data.OtaCheckResult
 import app.fiberdeck.data.OtaConfig
 import app.fiberdeck.data.ThemeMode
@@ -93,6 +94,7 @@ fun SettingsScreen(
     onDismissMessage: () -> Unit = {},
     onPrepareDiagnostics: () -> Unit = {},
     onClearActionLog: () -> Unit = {},
+    onAutoSendLogs: (Boolean) -> Unit = {},
 ) {
     Scaffold(
         topBar = {
@@ -194,6 +196,7 @@ fun SettingsScreen(
                     state = state,
                     onPrepareDiagnostics = onPrepareDiagnostics,
                     onClearActionLog = onClearActionLog,
+                    onAutoSendLogs = onAutoSendLogs,
                 )
             }
             item(key = "about") {
@@ -587,6 +590,7 @@ private fun DiagnosticsCard(
     state: UiState,
     onPrepareDiagnostics: () -> Unit,
     onClearActionLog: () -> Unit,
+    onAutoSendLogs: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -647,6 +651,39 @@ private fun DiagnosticsCard(
                     }
                 }
             }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Auto-send logs to Muse",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    when {
+                        !LogUploadConfig.endpointReady ->
+                            "Waiting for the log endpoint to be " +
+                                "connected; reports stay on this phone " +
+                                "and in the share sheet for now."
+                        state.lastLogSentMillis > 0 ->
+                            "Last sent " + java.text.SimpleDateFormat(
+                                "HH:mm:ss", java.util.Locale.US,
+                            ).format(java.util.Date(state.lastLogSentMillis)) +
+                                ". Redacted report only, on internet."
+                        else ->
+                            "Redacted report sent after actions, " +
+                                "on internet only. Nothing sent yet."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = state.autoSendLogs,
+                onCheckedChange = onAutoSendLogs,
+            )
         }
         Spacer(Modifier.height(12.dp))
         Button(

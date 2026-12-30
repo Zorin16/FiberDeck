@@ -28,7 +28,11 @@ IP/SSID/serial), Settings → Diagnostics with per-feature health
 (working/failing/not tested), log viewer, Copy report and one-tap
 Send to Muse via the Android share sheet (text + .txt file; no
 server/token), inline Send report after any failed action, and
-macfilter/ipincoming recipe summaries in diagnostics. Unconfirmed
+macfilter/ipincoming recipe summaries in diagnostics, and live
+log auto-upload to the user's Cloudflare Worker (toggle default on,
+debounced after actions + on background, validated internet only,
+retry queue, last-sent time) — endpoint is a single constant still
+awaiting the exact deployed URL, so uploads skip until it lands. Unconfirmed
 until retest on the desktop device; activating MAC block will
 disconnect that device from Wi-Fi.
 
