@@ -1,0 +1,145 @@
+name: Build FiberDeck APK
+
+# Signed releases only: a v* tag (or a manual dispatch) builds, tests,
+# lints, signs and publishes the GitHub Release the in-app OTA updater
+# reads. Ordinary pushes to main do not trigger a release build.
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+# Creating/updating the GitHub Release that the in-app OTA updater reads.
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      # compileSdk 36 / buildTools 36.0.0 (app/build.gradle.kts). Install
+      # them explicitly so the build does not depend on whatever the
+      # runner image happens to preinstall.
+      - name: Install Android platform and build tools
+        run: |
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      # The repo ships gradle-wrapper.properties but no wrapper jar (it is a
+      # binary). Generate the wrapper once in CI, then build through it so
+      # local and CI builds use the exact same Gradle version.
+      - name: Generate Gradle wrapper
+        run: gradle wrapper --gradle-version 8.11.1
+
+      # Stable signing key for OTA: Android refuses to install an update
+      # signed with a different key than the installed app, and each
+      # Actions runner would otherwise generate a fresh debug key. The
+      # long-lived PKCS12 keystore is stored base64-encoded in repository
+      # secrets together with its password and alias; nothing secret is
+      # committed. The build fails loudly if the secrets are missing —
+      # a release must never silently ship unsigned or debug-signed.
+      - name: Decode signing keystore from secrets
+        env:
+          FIBERDECK_KEYSTORE_BASE64: ${{ secrets.FIBERDECK_KEYSTORE_BASE64 }}
+          FIBERDECK_KEYSTORE_PASSWORD: ${{ secrets.FIBERDECK_KEYSTORE_PASSWORD }}
+          FIBERDECK_KEY_ALIAS: ${{ secrets.FIBERDECK_KEY_ALIAS }}
+          FIBERDECK_KEY_PASSWORD: ${{ secrets.FIBERDECK_KEY_PASSWORD }}
+        run: |
+          if [ -z "$FIBERDECK_KEYSTORE_BASE64" ] \
+             || [ -z "$FIBERDECK_KEYSTORE_PASSWORD" ] \
+             || [ -z "$FIBERDECK_KEY_ALIAS" ] \
+             || [ -z "$FIBERDECK_KEY_PASSWORD" ]; then
+            echo "::error::Signing secrets are missing; refusing to build an unsigned release."
+            exit 1
+          fi
+          printf '%s' "$FIBERDECK_KEYSTORE_BASE64" | base64 --decode \
+            > "$RUNNER_TEMP/fiberdeck-release.p12"
+          {
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/fiberdeck-release.p12"
+            echo "KEYSTORE_PASSWORD=$FIBERDECK_KEYSTORE_PASSWORD"
+            echo "KEY_ALIAS=$FIBERDECK_KEY_ALIAS"
+            echo "KEY_PASSWORD=$FIBERDECK_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+          echo "Signing keystore decoded; building signed release APK."
+
+      # Unit tests and lint gate the release: if either fails, nothing is
+      # published. Lint runs properly here (the local toolchain cannot).
+      - name: Run unit tests
+        run: ./gradlew testReleaseUnitTest --stacktrace
+
+      - name: Run lint
+        run: ./gradlew lintRelease --stacktrace
+
+      - name: Build signed release APK
+        run: ./gradlew assembleRelease --stacktrace
+
+      # OTA convention: release tag v<versionName>, asset
+      # FiberDeck-v<versionName>.apk. The app compares the tag against its
+      # own versionName, so bump versionName in app/build.gradle.kts for
+      # every release you want phones to pick up.
+      - name: Read version and stage APK
+        id: version
+        run: |
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          cp app/build/outputs/apk/release/app-release.apk "FiberDeck-v${VERSION}.apk"
+          ls -lh "FiberDeck-v${VERSION}.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FiberDeck-release-apk
+          path: FiberDeck-v${{ steps.version.outputs.version }}.apk
+          if-no-files-found: error
+
+      # Release notes come from the matching CHANGELOG.md section. Create
+      # the release if it does not exist, otherwise refresh its notes and
+      # replace the APK asset (--clobber), so re-running a build of the
+      # same version never fails on "release already exists".
+      - name: Publish GitHub Release (OTA source)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          TAG="v${VERSION}"
+          APK="FiberDeck-v${VERSION}.apk"
+          # Extract this version's CHANGELOG section (heading to next ##).
+          awk -v ver="$VERSION" '
+            $0 ~ "^## \\[" ver "\\]" { in_section = 1; next }
+            in_section && /^## \[/ { exit }
+            in_section { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          if [ ! -s "$RUNNER_TEMP/release-notes.md" ]; then
+            echo "FiberDeck ${VERSION} — Huawei HG8245 router control." \
+              > "$RUNNER_TEMP/release-notes.md"
+          fi
+          {
+            echo ""
+            echo "Install the APK below, or update from inside FiberDeck"
+            echo "(Settings → Check for updates)."
+          } >> "$RUNNER_TEMP/release-notes.md"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "FiberDeck ${VERSION}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release upload "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" \
+              --title "FiberDeck ${VERSION}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
