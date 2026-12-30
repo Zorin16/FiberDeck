@@ -1094,7 +1094,11 @@ object LoginSchemeDetector {
     }
 
     private fun redactCode(code: String): String {
-        var out = code.replace(Regex("""['"][^'"]{25,}['"]""")) { match ->
+        // Same-quote matching only: a ['"]...['"] pattern matches
+        // ACROSS literals and leaves long strings unmasked.
+        var out = code.replace(
+            Regex("""'[^'\n]{25,}'|"[^"\n]{25,}""""),
+        ) { match ->
             "'…len${match.value.length - 2}'"
         }
         out = out.replace(
