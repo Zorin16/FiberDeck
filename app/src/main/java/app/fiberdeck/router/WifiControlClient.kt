@@ -154,8 +154,10 @@ private fun RouterClient.PanelSession.rankedCandidates(
         .sortedBy { it.first }
         .map { it.second }
     // Menu-discovered first; guesses capped (probe-storm guard).
-    return if (discovered.isNotEmpty()) discovered.distinct().take(3)
-    else static.distinct().take(3)
+    // Negative-cached 404 paths are never re-probed (v2.2.0).
+    val live = discovered.filterNot { isUnavailable(it) }
+    return if (live.isNotEmpty()) live.distinct().take(6)
+    else static.filterNot { isUnavailable(it) }.distinct().take(4)
 }
 
 private fun RouterClient.PanelSession.findWlanBasicPage(): FoundPage =
@@ -267,11 +269,16 @@ suspend fun RouterClient.loadWifiState(): WifiLoadState =
 suspend fun RouterClient.loadRouterActionsState(): RouterActionsState =
     withPanelSession { session ->
         val tools = session.findSystemToolsPage()
+        // Confirmed reset page counts even if identification is
+        // inconclusive: reboot recipe/token come from that page.
+        val resetPage = tools.page ?: runCatching {
+            session.fetchPage("/html/management/reset.asp")
+        }.getOrNull()
         val passwordPage = session.findLoginPasswordPage()
         val form = passwordPage.page?.let { WifiControl.parseLoginPasswordForm(it) }
         RouterActionsState(
-            rebootAvailable = tools.page != null,
-            rebootReason = if (tools.page != null) {
+            rebootAvailable = resetPage != null,
+            rebootReason = if (resetPage != null) {
                 null
             } else {
                 "The system-tools page was not identified; reboot will " +

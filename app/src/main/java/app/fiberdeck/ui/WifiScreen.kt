@@ -1173,12 +1173,30 @@ private fun AdvancedCard(
         wlan.modeOptions.isNotEmpty() || wlan.widthOptions.isNotEmpty()
     val hasValues = wlan.txPower != null || wlan.mode != null || wlan.width != null
     if (!hasOptions && !hasValues) {
-        UnavailableCard(
-            "Advanced Wi-Fi settings unavailable",
-            "TX power, Wi-Fi mode and channel width could not be read " +
-                "from this firmware's WLAN advanced page, so FiberDeck " +
-                "shows no controls for them rather than guessing.",
-        )
+        // No advanced page on this firmware: show what wlaninfo
+        // actually reports (channel/security/radio) read-only
+        // instead of a dead "unavailable" card (v2.2.0).
+        val main = wlan.mainSsid
+        SectionCard("Advanced (read from router)") {
+            InfoRow("Channel", wlan.channel?.toString())
+            InfoRow("Radio", when (wlan.radioEnabled) {
+                true -> "On"; false -> "Off"; null -> null
+            })
+            InfoRow("Security", listOfNotNull(
+                main?.beaconType, main?.authMode, main?.encryption,
+            ).joinToString(" / ").ifEmpty { null })
+            InfoRow("TX power", null)
+            InfoRow("Wi-Fi mode", null)
+            InfoRow("Channel width", null)
+            Text(
+                "This firmware exposes no WLAN advanced page, so TX " +
+                    "power, mode and width cannot be read or changed " +
+                    "here. Channel can be changed in the channel card " +
+                    "above when the config page is identified.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         return
     }
     var txPower by remember(wlan.txPower) { mutableStateOf(wlan.txPower) }
@@ -1522,10 +1540,21 @@ private fun ScheduleCard(
             }
         }
         Spacer(Modifier.height(10.dp))
+        if (!enabled) {
+            Text(
+                "Turn the schedule on, pick devices and a time " +
+                    "window, then Save. Saving with it off stores " +
+                    "the window without applying it.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Button(
             onClick = { onSaveSchedule(draft) },
-            enabled = draftChanged && (!enabled || draft.isValid),
-        ) { Text("Save schedule") }
+            // Always saveable when valid (v2.2.0): a disabled Save
+            // with no explanation read as broken.
+            enabled = !enabled || draft.isValid,
+        ) { Text(if (draftChanged) "Save schedule" else "Save schedule (saved)") }
     }
 
     pickingStart?.let { isStart ->

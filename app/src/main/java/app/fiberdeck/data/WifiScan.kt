@@ -247,7 +247,13 @@ object WifiScan {
                 }
             }
         }
-        return outcome ?: ScanOutcome.Failed(
+        return outcome ?: cached()?.let {
+            ScanOutcome.Throttled(
+                "The fresh scan did not finish within 15 seconds; " +
+                    "showing the last scan Android gave this phone.",
+                it,
+            )
+        } ?: ScanOutcome.Failed(
             "The Wi-Fi scan did not finish within 15 seconds. Try again; " +
                 "if it keeps failing, toggle Wi-Fi off and on.",
         )

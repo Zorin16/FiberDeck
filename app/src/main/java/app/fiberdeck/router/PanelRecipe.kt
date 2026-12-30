@@ -112,7 +112,7 @@ data class SubmitRecipe(
 
     /** Unresolved `{var}` placeholders in the action template. */
     val placeholders: List<String>
-        get() = Regex("""\{([^}]+)}""").findAll(actionTemplate.orEmpty())
+        get() = Regex("""[{]([^}]+)[}]""").findAll(actionTemplate.orEmpty())
             .map { it.groupValues[1] }.distinct().toList()
 
     /**
@@ -225,7 +225,7 @@ object PanelRecipe {
     /** Brace-matched `function name(...) { ... }` bodies. */
     internal fun jsFunctions(html: String): List<Pair<String, String>> {
         val result = mutableListOf<Pair<String, String>>()
-        val header = Regex("""function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{""")
+        val header = Regex("""function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*[{]""")
         for (match in header.findAll(html)) {
             val start = match.range.last // the '{'
             var depth = 0

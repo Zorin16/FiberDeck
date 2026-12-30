@@ -546,7 +546,7 @@ object LoginSchemeDetector {
         }
         val actionParsed = action.first.contains("login.cgi", true) &&
             (formActionRaw != null || location != null ||
-                Regex("""setAction|action\s*=|\$\.ajax|\$\.post|url\s*:""")
+                Regex("""setAction|action\s*=|[$]\.ajax|[$]\.post|url\s*:""")
                     .containsMatchIn(text))
         val submitMethod = when {
             urlQueryRecipe -> "GET"
@@ -700,7 +700,7 @@ object LoginSchemeDetector {
         val def = Regex(
             """(?:function\s+$namePattern\s*\(([^)]*)\)""" +
                 """|(?:window\.|var\s+|let\s+|const\s+)?$namePattern\s*=\s*function\s*\(([^)]*)\))""" +
-                """\s*\{""",
+                """\s*[{]""",
             RegexOption.IGNORE_CASE,
         ).find(text) ?: return null
         var depth = 1
@@ -899,7 +899,7 @@ object LoginSchemeDetector {
         val out = mutableListOf<Pair<String, String>>()
         // stModifyUserInfo constructor mapping.
         val ctor = Regex(
-            """function\s+stModifyUserInfo\s*\(([^)]*)\)\s*\{""",
+            """function\s+stModifyUserInfo\s*\(([^)]*)\)\s*[{]""",
         ).find(text)
         if (ctor != null) {
             val paramNames = ctor.groupValues[1].split(',')
@@ -1772,10 +1772,10 @@ object LoginSchemeDetector {
     fun objectLiteralFields(text: String): List<Pair<String, String>> {
         val out = mutableListOf<Pair<String, String>>()
         val dataBlocks = mutableListOf<String>()
-        Regex("""data\s*:\s*\{""").findAll(text).forEach { match ->
+        Regex("""data\s*:\s*[{]""").findAll(text).forEach { match ->
             balancedBlock(text, match.range.last)?.let { dataBlocks += it }
         }
-        Regex("""\$\.(?:post|get)\s*\(""").findAll(text).forEach { match ->
+        Regex("""[$]\.(?:post|get)\s*\(""").findAll(text).forEach { match ->
             val args = callArgumentsAt(text, match.range.last)
             args.getOrNull(1)?.trim()?.takeIf { it.startsWith("{") }
                 ?.let { dataBlocks += it.removeSurrounding("{", "}") }
@@ -1998,7 +1998,7 @@ object LoginSchemeDetector {
                 .find(text)?.groupValues?.get(1)
             ?: Regex("""url\s*:\s*['"]([^'"]*login\.cgi[^'"]*)['"]""")
                 .find(text)?.groupValues?.get(1)
-            ?: Regex("""\$\.(?:post|get)\s*\(\s*['"]([^'"]*login\.cgi[^'"]*)['"]""")
+            ?: Regex("""[$]\.(?:post|get)\s*\(\s*['"]([^'"]*login\.cgi[^'"]*)['"]""")
                 .find(text)?.groupValues?.get(1)
             ?: Regex("""action\s*=\s*["']([^"']*login\.cgi[^"']*)["']""", RegexOption.IGNORE_CASE)
                 .find(text)?.groupValues?.get(1)

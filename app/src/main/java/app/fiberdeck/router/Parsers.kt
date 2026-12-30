@@ -82,7 +82,7 @@ object Parsers {
      */
     fun constructorDefinitions(html: String): Map<String, List<String>> {
         val result = LinkedHashMap<String, List<String>>()
-        val defRegex = Regex("""function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{""")
+        val defRegex = Regex("""function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*[{]""")
         for (match in defRegex.findAll(html)) {
             val name = match.groupValues[1]
             val params = match.groupValues[2].split(',').map { it.trim() }
@@ -190,7 +190,7 @@ object Parsers {
             """\b([A-Za-z_$][\w$]*)(?:\[\d+\])?\.([A-Za-z_$][\w$]*)\s*=\s*(-?\d+(?:\.\d+)?)\s*;""",
         ).findAll(html).forEach { put(it.groupValues[1], it.groupValues[2], it.groupValues[3]) }
         // Object literals: var Name = { Key: 'v', Key2: 3 };
-        val literalRegex = Regex("""\b(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*\{""")
+        val literalRegex = Regex("""\b(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*[{]""")
         for (match in literalRegex.findAll(html)) {
             val body = balancedBody(html, match.range.last, '{', '}') ?: continue
             if (!body.contains(':')) continue
@@ -352,18 +352,58 @@ object Parsers {
         Regex(
             """\b(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*(-?\d+(?:\.\d+)?)\s*;""",
         ).findAll(html).forEach { result.putIfAbsent(it.groupValues[1], it.groupValues[2]) }
+        // new Array('a','b') and ['a','b'] forms (v2.2.0: the bracket
+        // form previously required a '(' after '[', so MainDnss in
+        // bracket form never parsed and DNS stayed empty).
         Regex(
-            """\b(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+Array|\[)\s*\(([^)]*)\)""",
+            """\b(?:var\s+)?([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+Array\s*\(([^)]*)\)|\[([^\]]*)\])""",
         ).findAll(html).forEach { match ->
-            val values = splitArgs(match.groupValues[2])
+            val values = splitArgs(match.groupValues[2].ifEmpty { match.groupValues[3] })
                 .map { it.trim().trim('\'', '"') }
                 .filter { it.isNotEmpty() && it != "null" }
             if (values.isNotEmpty()) {
                 result.putIfAbsent(match.groupValues[1], values.joinToString(","))
             }
         }
+        Regex(
+            """\b([A-Za-z_$][\w$]*)\[\d+\]\s*=\s*['"]([^'"]*)['"]""",
+        ).findAll(html).forEach { match ->
+            val name = match.groupValues[1]
+            val value = match.groupValues[2]
+            val existing = result[name]
+            result[name] = if (existing.isNullOrEmpty()) value
+            else "$existing,$value"
+        }
         return result
     }
+
+    /**
+     * DNS servers from page variables: MainDnss/DnsServerList in any
+     * assignment shape (string, Array, bracket list, indexed), plus a
+     * direct scan for those names in the raw body as a last resort.
+     */
+    fun dnsServersFromVars(vars: Map<String, String>, body: String): List<String> {
+        val names = listOf(
+            "MainDnss", "MainDns", "DNSServers", "DnsServers",
+            "DnsServerList", "dnss", "DnsServer", "DNSServer",
+            "MainPriDNS", "MainSecDNS",
+        )
+        val fromVars = names.flatMap { name ->
+            vars[name]?.let { findAllIpv4(it) }.orEmpty()
+        }
+        if (fromVars.isNotEmpty()) return fromVars.distinct()
+        return names.flatMap { name ->
+            Regex(
+                """\b""" + Regex.escape(name) +
+                    """\b[^;]{0,200}""",
+            ).findAll(body).flatMap { findAllIpv4(it.value) }
+        }.distinct()
+    }
+
+    fun findAllIpv4(text: String): List<String> =
+        ipv4Regex.findAll(text).map { it.value }
+            .filter { ip -> ip.split('.').all { it.toIntOrNull() in 0..255 } }
+            .distinct().toList()
 
     fun Map<String, String>.find(vararg labelParts: String): String? {
         for (part in labelParts) {
@@ -460,7 +500,11 @@ object Parsers {
         val unquoted = Regex(
             """(?is)\b(?:href|src|action)\s*=\s*([^\s>"']+\.asp[^\s>"']*)""",
         ).findAll(html).map { it.groupValues[1] }
-        return (quoted + unquoted)
+        // Bare tokens in menu arrays: [.., html/wlan/wlanbasic.asp, ..]
+        val bare = Regex(
+            """(?i)([A-Za-z0-9_./-]+\.asp)(?:\\?[^\\s"',\\]]*)?""",
+        ).findAll(html).map { it.groupValues[1] }
+        return (quoted + unquoted + bare)
             .mapNotNull { resolvePath(it, basePath) }
             .distinct()
             .toList()

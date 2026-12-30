@@ -51,7 +51,7 @@ private val IP_FILTER_STATIC = listOf(
     "/html/ssmp/security/ipoutgoing.asp",
 )
 
-private val DHCP_STATIC_KEYWORDS = listOf("dhcpstatic", "staticip", "dhcp_static", "staticaddress")
+private val DHCP_STATIC_KEYWORDS = listOf("dhcpstatic", "staticip", "dhcp_static", "staticaddress", "dhcp", "lanhostconfig", "lanconfig")
 private val DHCP_STATIC_STATIC = listOf(
     "/html/bbsp/dhcpstatic/dhcpstatic.asp",
     "/html/lan/dhcpstatic.asp",
@@ -102,7 +102,7 @@ internal fun RouterClient.PanelSession.findPage(
     var candidates = if (known != null) {
         listOf(known)
     } else {
-        candidatesFor(keywords, static).distinct().take(4)
+        candidatesFor(keywords, static).distinct().take(8)
     }
     var index = 0
     while (index < candidates.size) {
@@ -696,6 +696,10 @@ private fun RouterClient.PanelSession.internetBlock(
     // A rule may already exist with the filter off/unreadable: then only
     // the enable toggle is needed, never a duplicate rule.
     val existingRule = ipState.ruleForIp(targetIp)
+    // Reservation is best-effort (v2.2.0): this firmware exposes no
+    // DHCP form page, so hard-blocking on it made internet-block
+    // impossible. Warn and proceed — the rule follows the current IP.
+    var reservationWarning = ""
     if (existingReservation == null) {
         val reservationResult = addReservationLocked(dhcpFound.page, mac, targetIp)
         when (reservationResult) {
@@ -707,11 +711,18 @@ private fun RouterClient.PanelSession.internetBlock(
                     "later hit a different device. Refresh and check the " +
                     "reservation, then try again.",
             )
-            else -> return WriteResult.Unavailable(
-                "Internet blocking first reserves a fixed IP so the rule " +
-                    "cannot drift to another device, but that step failed: " +
-                    reservationResult.message,
-            )
+            else -> {
+                reservationWarning =
+                    " Note: no fixed IP reservation could be made on " +
+                    "this firmware (" + reservationResult.message +
+                    "), so the rule follows the device's current " +
+                    "address $targetIp; if the router later gives it " +
+                    "a different address, re-apply the block."
+                recordWriteResult(
+                    "ipBlock reservation unavailable; proceeding " +
+                        "without reservation",
+                )
+            }
         }
     }
 
@@ -767,7 +778,8 @@ private fun RouterClient.PanelSession.internetBlock(
             return WriteResult.Confirmed(
                 "Internet block confirmed by read-back: rule in " +
                     "place and filter on. The device stays connected " +
-                    "to Wi-Fi/LAN but should have no internet.",
+                    "to Wi-Fi/LAN but should have no internet." +
+                    reservationWarning,
             )
         }
     }
@@ -844,7 +856,8 @@ private fun RouterClient.PanelSession.internetBlock(
             "Internet block activated and confirmed by read-back: " +
                 "rule in place and filter on. The device stays " +
                 "connected to Wi-Fi/LAN but should have no internet. " +
-                "Confirm on the device that internet actually stops.",
+                "Confirm on the device that internet actually stops." +
+                reservationWarning,
         )
         after.ruleForIp(targetIp) == null -> WriteResult.Failed(
             "Stage enable-filter: the rule is no longer listed after " +

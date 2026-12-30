@@ -846,3 +846,19 @@ longer identifies itself is evicted and candidates are retried.
   53-byte 404 = dead session; 47 on unconfirmed paths = missing.
 - Login verifies markers on deviceinfo/waninfo/userdevinfo,
   one silent re-login maximum, then honest failure.
+
+## v2.2.0 fixes (2026-12-30 v2.1.0 log evidence)
+
+- Android ICU regex rejects `\{`/`\}`/`\$` escapes the JVM accepts;
+  use `[{]`/`[}]`/`[$]`. macBlock/macUnblock died on this.
+- `/html/management/account.asp` is absent on V1R006 (404/47) and
+  must never count as session expiry. 404 paths are negative-cached
+  per session; tab visits do not re-probe them (211 requests → far
+  fewer).
+- No DHCP form page on this firmware: internet-block proceeds
+  without a fixed-IP reservation, warning that the rule follows the
+  current IP. Sent-but-unconfirmed reservation still hard-stops.
+- MainDnss may be Array(...), ['..'], a comma string, or indexed
+  assignments; all shapes parsed for DNS.
+- Menu harvest reads bare .asp tokens too; advanced Wi-Fi values
+  fall back to wlaninfo (channel/security/radio) read-only.

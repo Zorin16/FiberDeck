@@ -4,6 +4,29 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [2.2.0] — 2026-12-30
+
+Fix-all from the v2.1.0 live log (login/dashboard/Wi-Fi/traffic
+live counters working). (1) macBlock/macUnblock died on an
+Android-ICU-invalid regex escape (`\{([^}]+)}`); all `\{`/`\}`/`\$`
+escapes replaced with character classes, plus a source-scanning
+test compiling every Regex literal and rejecting Android-invalid
+escapes. (2) ipBlock no longer hard-blocks when no DHCP form page
+exists: reservation is best-effort, warns, and proceeds with the
+rule on the current IP; DHCP/LAN menu keywords broadened.
+(3) Session churn: account.asp 404 is "not present", never expiry;
+404 paths are negative-cached per session and never re-probed.
+(4) Router tab: actions load failure sets an unavailable state
+instead of stuck "Checking…"; confirmed reset.asp counts for
+reboot availability. (5) Menu harvest also reads bare .asp tokens;
+WLAN/parental/DHCP identification keywords broadened; advanced
+card shows wlaninfo channel/security/radio read-only when no
+advanced page exists; app-side schedule Save always enabled when
+valid with an explanatory hint. (6) DNS: MainDnss/DnsServerList
+parsed in Array, bracket, string and indexed shapes (bracket form
+previously never parsed). Channel scan outcomes are logged;
+timeout falls back to cached results.
+
 ## [2.1.0] — 2026-12-30
 
 Login regression deep audit (browser login works with the same

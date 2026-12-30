@@ -60,6 +60,14 @@ class RouterClient(
     /** Feature name -> confirmed/cached page path (never evicted). */
     internal val identifiedPages = mutableMapOf<String, String>()
 
+    /**
+     * Paths that answered 404 this session (negative cache, v2.2.0):
+     * unavailable pages are not re-probed on every tab visit — the
+     * account.asp 404 loop drove 211 panel requests and repeated
+     * re-logins in the v2.1.0 log. Cleared on each login attempt.
+     */
+    internal val unavailablePaths = mutableSetOf<String>()
+
     init {
         // Confirmed V1R006 paths + persisted cache: identified once,
         // never lost to a later 404 / session expiry.
@@ -92,6 +100,21 @@ class RouterClient(
             "modify password" to "/html/management/account.asp",
             "modify login password" to "/html/management/account.asp",
         )
+        /**
+         * Confirmed-listed paths that are simply absent on this
+         * firmware: a 404 there is "not present", never session
+         * expiry (v2.1.0 log: account.asp 404/47 looped re-login).
+         */
+        val EXPIRY_EXEMPT_PATHS: Set<String> = setOf(
+            "/html/management/account.asp",
+        )
+
+        /** True when a 404/47 on [path] means the session is dead. */
+        fun isExpiryShape(path: String, code: Int, bytes: Int): Boolean =
+            code == 404 && path !in EXPIRY_EXEMPT_PATHS &&
+                (bytes == 53 ||
+                    (bytes == 47 && path in CONFIRMED_PAGES.values))
+
         /** Unknown-family probe budget per explicit diagnostics run. */
         const val MAX_PROBE_REQUESTS = 24
     }
@@ -215,6 +238,7 @@ class RouterClient(
         // Fresh connection so token + login share one socket.
         http.close()
         http.clearCookies()
+        unavailablePaths.clear()
         loggedIn = false
         // Stage 1 (non-fatal): load the login page like a browser does
         // and detect the password scheme. On the plain HG8245 this
@@ -1022,10 +1046,13 @@ class RouterClient(
         // 404 on a CONFIRMED page — those pages exist on this
         // firmware, so 47 there means unauthenticated, not missing.
         // 47 on an unconfirmed/guessed path stays "not present".
+        if (response.code == 404 &&
+            (path !in CONFIRMED_PAGES.values || path in EXPIRY_EXEMPT_PATHS)
+        ) {
+            unavailablePaths += path
+        }
         if (looksLikeLoginPage(response.body) ||
-            (response.code == 404 && response.bodyBytes.size == 53) ||
-            (response.code == 404 && response.bodyBytes.size == 47 &&
-                path in CONFIRMED_PAGES.values)
+            isExpiryShape(path, response.code, response.bodyBytes.size)
         ) {
             recordSession("expired at $path HTTP ${response.code}/${response.bodyBytes.size}")
             loggedIn = false
@@ -1057,6 +1084,7 @@ class RouterClient(
     ): PageResult<T> {
         var sawPage = false
         for (path in candidates) {
+            if (path in unavailablePaths) continue
             val response = fetch(path)
             recordProbe(feature, path, response.body, response.code)
             if (response.code == 404 || response.body.isBlank()) continue
@@ -1354,7 +1382,11 @@ class RouterClient(
                 keywords.any { path.contains(it, ignoreCase = true) }
             }
             return (discovered + static).distinct()
+                .filterNot { it in this@RouterClient.unavailablePaths }
         }
+
+        fun isUnavailable(path: String): Boolean =
+            path in this@RouterClient.unavailablePaths
 
         /** Fetches and parses one form page; null when missing/unreadable. */
         fun recordWriteResult(note: String) =
@@ -1364,6 +1396,7 @@ class RouterClient(
             this@RouterClient.recordRecipe(label, page)
 
         fun fetchPage(path: String): PanelPage? {
+            if (isUnavailable(path)) return null
             val response = fetch(path)
             recordProbe("page", path, response.body, response.code)
             if (response.code !in 200..299 || response.body.isBlank()) return null
@@ -1606,15 +1639,15 @@ class RouterClient(
                 "wlanbasic", "wlanconfig", "basicwlan", "wlancfg",
                 "wificonfig", "ssidconfig", "wlan/basic",
             ),
-            "wifi advanced" to listOf("wlanadvanced", "advancedwlan", "wlanadv"),
+            "wifi advanced" to listOf("wlanadvanced", "advancedwlan", "wlanadv", "wlan/advanced", "advancedconfig"),
             "wifi security" to listOf("wlansecurity", "securitywlan"),
             "wifi status" to listOf("wlaninfo"),
             "mac filter" to listOf("wlanmacfilter", "macfilter"),
             "ip filter" to listOf("ipoutgoing", "ipfilter", "ipincoming"),
-            "dhcp static" to listOf("dhcpstatic", "staticaddress"),
+            "dhcp static" to listOf("dhcpstatic", "staticaddress", "staticip", "dhcp_static"),
             "dhcp server" to listOf("dhcpserver", "lanhostconfig", "dhcp"),
             "lan" to listOf("lanhost", "lanconfig", "laninfo"),
-            "parental" to listOf("parentalcontrol", "urlfilter"),
+            "parental" to listOf("parentalcontrol", "parental", "urlfilter", "url_filter", "schedule"),
             "reboot" to listOf("reset", "reboot", "restart"),
             "modify password" to listOf(
                 "modifypassword", "changepassword", "account",
@@ -1968,12 +2001,7 @@ class RouterClient(
                 wanFromFields(record.fields)?.let { extras += it }
             }
             val vars = Parsers.varAssignments(body)
-            val dnsFromVars = listOf("MainDnss", "MainDns", "DNSServers", "DnsServers", "DnsServerList", "dnss", "DnsServer", "DNSServer")
-                .firstNotNullOfOrNull { vars[it] }
-                ?.let {
-                    Regex("""(\d{1,3}\.){3}\d{1,3}""").findAll(it)
-                        .map { m -> m.value }.distinct().toList()
-                }.orEmpty()
+            val dnsFromVars = Parsers.dnsServersFromVars(vars, body)
             return connections.map { base ->
                 var merged = base
                 for (extra in extras) merged = mergeWan(merged, extra)
@@ -2064,8 +2092,15 @@ class RouterClient(
             return null
         }
         val dnsRaw = listOfNotNull(
-            pick("DNSServers", "DnsServers", "DNS", "PrimaryDNS", "DnsServer", "DNSServer1", "MainPriDNS"),
-            pick("SecondaryDNS", "DnsServer2", "DNSServer2", "MainSecDNS"),
+            pick(
+                "DNSServers", "DnsServers", "DNS", "PrimaryDNS", "DnsServer",
+                "DNSServer1", "MainPriDNS", "DnsServerList", "MainDnss",
+                "DNSServerList", "IPv4DNSServers", "Dns1", "DNS1",
+            ),
+            pick(
+                "SecondaryDNS", "DnsServer2", "DNSServer2", "MainSecDNS",
+                "Dns2", "DNS2",
+            ),
         ).joinToString(",")
         val vlan = pick("VLANID", "VlanId", "VLAN", "VID", "X_HW_VLAN", "VlanIDMark")
         val priority = pick("Priority", "VLANPriority", "PBit", "Pri8021", "DefaultPriority")

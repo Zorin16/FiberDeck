@@ -931,6 +931,22 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val outcome = WifiScan.scan(getApplication())
             _state.update { it.copy(scanning = false, scanOutcome = outcome) }
+            logAction(
+                LogFeature.WIFI,
+                outcome is WifiScan.ScanOutcome.Results,
+                "channel-scan",
+                when (outcome) {
+                    is WifiScan.ScanOutcome.Results ->
+                        "networks=${outcome.networks.size} fresh=${outcome.fresh}"
+                    is WifiScan.ScanOutcome.PermissionNeeded ->
+                        "permission needed"
+                    is WifiScan.ScanOutcome.LocationOff -> "location off"
+                    is WifiScan.ScanOutcome.WifiOff -> "wifi off"
+                    is WifiScan.ScanOutcome.Throttled ->
+                        "throttled cached=${outcome.cached != null}"
+                    is WifiScan.ScanOutcome.Failed -> outcome.reason
+                },
+            )
         }
     }
 
@@ -949,15 +965,35 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 refreshDiagnostics()
             } catch (e: RouterException) {
-                _state.update { it.copy(routerActionsLoading = false) }
+                // Never leave the cards stuck on "Checking…" (v2.2.0).
+                _state.update {
+                    it.copy(
+                        routerActionsLoading = false,
+                        routerActions = RouterActionsState(
+                            rebootAvailable = false,
+                            rebootReason = friendlyError(e, automatic = false),
+                            loginPasswordAvailable = false,
+                            loginPasswordReason =
+                                friendlyError(e, automatic = false),
+                        ),
+                    )
+                }
                 showMessage(ActionMessageKind.FAILED, friendlyError(e, automatic = false))
             } catch (e: Exception) {
-                _state.update { it.copy(routerActionsLoading = false) }
-                showMessage(
-                    ActionMessageKind.FAILED,
-                    "Could not load router actions: " +
-                        (e.message ?: e.javaClass.simpleName),
-                )
+                val reason = "Could not load router actions: " +
+                    (e.message ?: e.javaClass.simpleName)
+                _state.update {
+                    it.copy(
+                        routerActionsLoading = false,
+                        routerActions = RouterActionsState(
+                            rebootAvailable = false,
+                            rebootReason = reason,
+                            loginPasswordAvailable = false,
+                            loginPasswordReason = reason,
+                        ),
+                    )
+                }
+                showMessage(ActionMessageKind.FAILED, reason)
             }
         }
     }
