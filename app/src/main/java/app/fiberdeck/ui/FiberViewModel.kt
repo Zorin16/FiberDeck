@@ -9,6 +9,8 @@ import app.fiberdeck.data.ActionLogLogic
 import app.fiberdeck.data.ActionLogStore
 import app.fiberdeck.data.AppLock
 import app.fiberdeck.data.LogFeature
+import app.fiberdeck.data.LiveRates
+import app.fiberdeck.data.LiveStatsLogic
 import app.fiberdeck.data.LogUploader
 import app.fiberdeck.data.AppSchedule
 import app.fiberdeck.data.CredentialStore
@@ -96,6 +98,8 @@ data class TrafficUiState(
     val selectedCounterId: String? = null,
     val downBps: Double? = null,
     val upBps: Double? = null,
+    /** Live rates incl. packet rates for the dashboard (v1.8.0). */
+    val liveRates: LiveRates? = null,
     val rateHistory: List<RatePoint> = emptyList(),
     val message: String? = null,
     val lastReadAtMillis: Long? = null,
@@ -111,6 +115,20 @@ data class SpeedUiState(
     val progress: SpeedProgress? = null,
     val result: SpeedResult? = null,
     val error: String? = null,
+)
+
+/**
+ * Live dashboard ping/loss (v1.8.0): real probes to the internet and
+ * the gateway, rolling window. Loss is measured (sent vs replies),
+ * never read from the router.
+ */
+data class DashboardLiveUiState(
+    val running: Boolean = false,
+    val internetMethod: PingMethod? = null,
+    val gatewayMethod: PingMethod? = null,
+    val internetSamples: List<PingSample> = emptyList(),
+    val gatewaySamples: List<PingSample> = emptyList(),
+    val lastProbeAtMillis: Long? = null,
 )
 
 data class PingUiState(
@@ -184,6 +202,7 @@ data class UiState(
     val scheduleConfig: ScheduleConfig = ScheduleConfig(),
     // Batch 4: traffic, speed/ping, settings, OTA, app lock.
     val traffic: TrafficUiState = TrafficUiState(),
+    val dashboardLive: DashboardLiveUiState = DashboardLiveUiState(),
     val usageSamples: List<UsageSample> = emptyList(),
     val speed: SpeedUiState = SpeedUiState(),
     val ping: PingUiState = PingUiState(),
@@ -214,6 +233,8 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
     private var trafficJob: kotlinx.coroutines.Job? = null
     private var speedJob: kotlinx.coroutines.Job? = null
     private var pingJob: kotlinx.coroutines.Job? = null
+    private var dashboardLiveJob: kotlinx.coroutines.Job? = null
+    private var dashboardLiveLogged = false
     private var logUploadJob: kotlinx.coroutines.Job? = null
     /** Pages known to carry counters; null = not probed, empty = none. */
     private var counterPages: List<String>? = null
@@ -422,6 +443,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
     fun disconnect() {
         rebootJob?.cancel()
         rebootJob = null
+        stopDashboardLive()
         stopTrafficPolling()
         cancelSpeedTest()
         stopPing()
@@ -1220,6 +1242,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         backgroundedAtMillis = System.currentTimeMillis()
         scheduleLogUpload(immediate = true)
         // No background polling: live traffic stops with the UI.
+        stopDashboardLive()
         stopTrafficPolling()
     }
 
@@ -1406,6 +1429,78 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Live dashboard stats (v1.8.0), started/stopped by the dashboard's
+     * lifecycle (visible + foregrounded only): counter polling via the
+     * existing traffic loop (~2 s, confirmed pages only) plus one ping
+     * probe to the internet and one to the gateway per cycle. Loss is
+     * measured from probe replies over a rolling window. Everything
+     * stops in background; no probe storms, no re-login from the loop.
+     */
+    fun startDashboardLive() {
+        if (dashboardLiveJob?.isActive == true) return
+        startTrafficPolling()
+        _state.update {
+            it.copy(dashboardLive = it.dashboardLive.copy(running = true))
+        }
+        dashboardLiveJob = viewModelScope.launch {
+            var sequence = _state.value.dashboardLive.internetSamples.size
+            while (true) {
+                val gateway = _state.value.host
+                val (internetMethod, internetMs) =
+                    pingEngine.pingOnce("1.1.1.1")
+                val (gatewayMethod, gatewayMs) = pingEngine.pingOnce(gateway)
+                sequence++
+                _state.update { state ->
+                    val live = state.dashboardLive
+                    state.copy(
+                        dashboardLive = live.copy(
+                            running = true,
+                            internetMethod = internetMethod,
+                            gatewayMethod = gatewayMethod,
+                            internetSamples = (live.internetSamples +
+                                PingSample(sequence, internetMs))
+                                .takeLast(LiveStatsLogic.PING_WINDOW),
+                            gatewaySamples = (live.gatewaySamples +
+                                PingSample(sequence, gatewayMs))
+                                .takeLast(LiveStatsLogic.PING_WINDOW),
+                            lastProbeAtMillis = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+                if (!dashboardLiveLogged) {
+                    dashboardLiveLogged = true
+                    val counter = _state.value.traffic.selected
+                    logAction(
+                        LogFeature.TRAFFIC,
+                        counter != null,
+                        "dashboard-live",
+                        "counterSource=${counter?.sourcePage ?: "none"} " +
+                            "constructor=${counter?.constructor ?: "none"} " +
+                            "scope=${counter?.scope?.name ?: "none"} " +
+                            "packets=${counter?.rxPackets != null} " +
+                            "pingInternet=${internetMethod.name} " +
+                            "pingGateway=${gatewayMethod.name}",
+                    )
+                }
+                kotlinx.coroutines.delay(2_000)
+            }
+        }
+    }
+
+    fun stopDashboardLive() {
+        dashboardLiveJob?.cancel()
+        dashboardLiveJob = null
+        stopTrafficPolling()
+        if (_state.value.dashboardLive.running) {
+            _state.update {
+                it.copy(
+                    dashboardLive = it.dashboardLive.copy(running = false),
+                )
+            }
+        }
+    }
+
     private fun applyTrafficError(e: RouterException) {
         val (status, message) = when (e) {
             is RouterException.SessionExpired -> TrafficStatus.SESSION_EXPIRED to
@@ -1453,6 +1548,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
             ?: result.primary
         var downBps: Double? = null
         var upBps: Double? = null
+        var liveRates: LiveRates? = null
         var history = _state.value.traffic.rateHistory
         if (selected != null && previousAt != null) {
             val before = previous[selected.id]
@@ -1464,6 +1560,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 upBps = TrafficCounters.rateBytesPerSecond(
                     TrafficCounters.diff(before.txBytes, selected.txBytes), elapsed,
                 )
+                liveRates = LiveStatsLogic.rates(before, selected, elapsed)
                 if (downBps != null && upBps != null && elapsed in 500..10_000) {
                     history = (history + RatePoint(
                         result.fetchedAtMillis, downBps, upBps,
@@ -1489,6 +1586,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                     selectedCounterId = selected?.id,
                     downBps = downBps ?: it.traffic.downBps,
                     upBps = upBps ?: it.traffic.upBps,
+                    liveRates = liveRates ?: it.traffic.liveRates,
                     rateHistory = history,
                     message = null,
                     lastReadAtMillis = result.fetchedAtMillis,

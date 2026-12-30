@@ -105,6 +105,58 @@ class PingEngine {
     }
 
     /**
+     * One probe for the live dashboard: ICMP via /system/bin/ping
+     * (`-c 1 -W 1`) when available, else TCP-connect timing. Returns
+     * the method actually used and millis (null = no reply = loss).
+     * A ping binary that cannot run at all falls back to TCP; a real
+     * timeout stays an honest ICMP loss.
+     */
+    suspend fun pingOnce(host: String): Pair<PingMethod, Double?> =
+        withContext(Dispatchers.IO) {
+            val pingBinary = listOf("/system/bin/ping", "/system/xbin/ping")
+                .firstOrNull { File(it).canExecute() }
+            if (pingBinary != null) {
+                try {
+                    val proc = ProcessBuilder(
+                        pingBinary, "-n", "-c", "1", "-W", "1", host,
+                    ).redirectErrorStream(true).start()
+                    val output = proc.inputStream.bufferedReader().readText()
+                    proc.waitFor()
+                    val reply = output.lineSequence()
+                        .mapNotNull { PingLogic.parsePingLine(it) }
+                        .firstOrNull()
+                    if (reply != null) {
+                        return@withContext PingMethod.ICMP to reply.second
+                    }
+                    if (output.contains("packets transmitted") ||
+                        PingLogic.isLossLine(output)
+                    ) {
+                        return@withContext PingMethod.ICMP to null
+                    }
+                    // Binary ran but said nothing recognisable: fall
+                    // through to TCP, labelled as such.
+                } catch (_: Exception) {
+                    // Fall through to TCP timing.
+                }
+            }
+            PingMethod.TCP_CONNECT to tcpOnce(host)
+        }
+
+    private fun tcpOnce(host: String): Double? {
+        val started = System.nanoTime()
+        return try {
+            try {
+                Socket().use { it.connect(InetSocketAddress(host, 443), 1_000) }
+            } catch (_: Exception) {
+                Socket().use { it.connect(InetSocketAddress(host, 80), 1_000) }
+            }
+            (System.nanoTime() - started) / 1_000_000.0
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * Pings [host] once per second until stopped / cancelled, emitting
      * each sample. Returns the method actually used. ICMP sequence gaps
      * become explicit loss samples so the graph and loss % stay honest.

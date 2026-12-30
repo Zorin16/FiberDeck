@@ -29,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -37,13 +38,43 @@ import app.fiberdeck.router.PageResult
 import app.fiberdeck.router.RouterSnapshot
 
 @Composable
-fun DashboardScreen(snapshot: RouterSnapshot, host: String) {
+fun DashboardScreen(
+    snapshot: RouterSnapshot,
+    host: String,
+    traffic: TrafficUiState,
+    live: DashboardLiveUiState,
+    onStartLive: () -> Unit,
+    onStopLive: () -> Unit,
+) {
+    // Live stats poll only while the dashboard is visible/foreground.
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val activity = context as? androidx.activity.ComponentActivity
+    androidx.compose.runtime.DisposableEffect(activity) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> onStartLive()
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> onStopLive()
+                else -> Unit
+            }
+        }
+        activity?.lifecycle?.addObserver(observer)
+        if (activity?.lifecycle?.currentState
+                ?.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) == true
+        ) {
+            onStartLive()
+        }
+        onDispose {
+            activity?.lifecycle?.removeObserver(observer)
+            onStopLive()
+        }
+    }
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item(key = "hero") { InternetHero(snapshot, host) }
+        item(key = "live") { LiveStatsCard(traffic, live) }
         item(key = "optical") {
             when (val optical = snapshot.optical) {
                 is PageResult.Ok -> SectionCard("Fiber signal") {
@@ -261,6 +292,193 @@ private fun HeroStat(label: String, value: String, modifier: Modifier = Modifier
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Live stats (v1.8.0): download/upload Mbps (+ MB/s) and packet
+ * totals/rates from router counters; ping + measured packet loss
+ * from real probes. Animated numbers, sparkline, honest labels.
+ */
+@Composable
+private fun LiveStatsCard(traffic: TrafficUiState, live: DashboardLiveUiState) {
+    val rates = traffic.liveRates
+    val counter = traffic.selected
+    val internet = app.fiberdeck.data.LiveStatsLogic.rollingPing(live.internetSamples)
+    val gateway = app.fiberdeck.data.LiveStatsLogic.rollingPing(live.gatewaySamples)
+    SectionCard("Live internet") {
+        AnimatedContent(
+            targetState = rates != null,
+            transitionSpec = { fadeIn(tween(350)) togetherWith fadeOut(tween(200)) },
+            label = "liveStats",
+        ) { hasRates ->
+            if (!hasRates) {
+                Text(
+                    when (traffic.status) {
+                        TrafficStatus.UNAVAILABLE ->
+                            "This firmware exposes no byte counters, so live " +
+                                "speed cannot be measured from the router."
+                        TrafficStatus.SESSION_EXPIRED ->
+                            "Router session expired — tap refresh to reconnect; " +
+                                "live stats resume after that."
+                        else -> "Measuring live speed from router counters…"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Column {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LiveSpeedReadout(
+                            label = "Download",
+                            mbps = rates?.downMbps,
+                            mbpsSecondary = rates?.downMBps,
+                            modifier = Modifier.weight(1f),
+                        )
+                        LiveSpeedReadout(
+                            label = "Upload",
+                            mbps = rates?.upMbps,
+                            mbpsSecondary = rates?.upMBps,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    LiveSparkline(traffic.rateHistory)
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        InfoRow(
+            "Packets received",
+            counter?.rxPackets?.let {
+                "${app.fiberdeck.data.LiveStatsLogic.formatCount(it)} · " +
+                    app.fiberdeck.data.LiveStatsLogic.formatPps(rates?.downPps)
+            },
+        )
+        InfoRow(
+            "Packets sent",
+            counter?.txPackets?.let {
+                "${app.fiberdeck.data.LiveStatsLogic.formatCount(it)} · " +
+                    app.fiberdeck.data.LiveStatsLogic.formatPps(rates?.upPps)
+            },
+        )
+        InfoRow(
+            "Ping (internet)",
+            if (internet.sent == 0) null else
+                "${app.fiberdeck.data.LiveStatsLogic.formatMs(internet.avgMs)} avg · " +
+                    "jitter ${app.fiberdeck.data.LiveStatsLogic.formatMs(internet.jitterMs)}",
+        )
+        InfoRow(
+            "Ping (router)",
+            if (gateway.sent == 0) null else
+                "${app.fiberdeck.data.LiveStatsLogic.formatMs(gateway.avgMs)} avg · " +
+                    "jitter ${app.fiberdeck.data.LiveStatsLogic.formatMs(gateway.jitterMs)}",
+        )
+        InfoRow(
+            "Packet loss (measured)",
+            if (internet.sent == 0) null else
+                "${app.fiberdeck.data.LiveStatsLogic.formatLoss(internet)} " +
+                    "(${internet.sent - internet.received}/${internet.sent} probes)",
+        )
+        Text(
+            "Speed and packets come from the router's " +
+                "${counter?.label ?: "traffic"} counter" +
+                (counter?.sourcePage?.let { " ($it)" } ?: "") +
+                ". Loss is measured with " +
+                (if (live.internetMethod ==
+                        app.fiberdeck.data.PingMethod.TCP_CONNECT
+                    ) "TCP-connect" else "ICMP") +
+                " ping probes — the router does not report loss itself.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun LiveSpeedReadout(
+    label: String,
+    mbps: Double?,
+    mbpsSecondary: Double?,
+    modifier: Modifier = Modifier,
+) {
+    val animated by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = (mbps ?: 0.0).toFloat(),
+        animationSpec = tween(600),
+        label = "liveSpeed",
+    )
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = modifier,
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(
+                    app.fiberdeck.data.LiveStatsLogic.formatMbps(
+                        animated.toDouble(),
+                    ),
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    "Mbps",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+            }
+            Text(
+                app.fiberdeck.data.LiveStatsLogic.formatMBps(mbpsSecondary),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LiveSparkline(history: List<RatePoint>) {
+    val downColor = MaterialTheme.colorScheme.primary
+    val upColor = MaterialTheme.colorScheme.tertiary
+    androidx.compose.foundation.Canvas(
+        Modifier
+            .fillMaxWidth()
+            .height(56.dp),
+    ) {
+        if (history.size < 2) return@Canvas
+        val maxBps = history.maxOf { maxOf(it.downBps, it.upBps) }
+            .coerceAtLeast(1.0)
+        fun points(selector: (RatePoint) -> Double) =
+            history.mapIndexed { index, point ->
+                androidx.compose.ui.geometry.Offset(
+                    x = size.width * index / (history.size - 1),
+                    y = size.height -
+                        (size.height * (selector(point) / maxBps)).toFloat(),
+                )
+            }
+        for ((selector, color) in listOf(
+            ({ p: RatePoint -> p.downBps }) to downColor,
+            ({ p: RatePoint -> p.upBps }) to upColor,
+        )) {
+            val pts = points(selector)
+            for (i in 0 until pts.size - 1) {
+                drawLine(
+                    color = color,
+                    start = pts[i],
+                    end = pts[i + 1],
+                    strokeWidth = 3f,
+                    cap = androidx.compose.ui.graphics.StrokeCap.Round,
                 )
             }
         }

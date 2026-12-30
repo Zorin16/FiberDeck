@@ -778,3 +778,17 @@ logs in as telecomadmin but feature-detects anyway.
   and on background, validated internet only, pending-flag retry
   queue. Endpoint single constant in LogUploadConfig (exact
   deployed Worker URL).
+
+## Live dashboard stats (v1.8.0)
+
+Download/upload Mbps + MB/s and packet totals/rates are counter
+deltas from the confirmed counter pages only
+(`/html/status/wlaninfo.asp` stPacketInfo, `/html/status/ethinfo.asp`
+LANStats), polled ~2 s while the dashboard is visible/foreground and
+stopped in background. 32-bit wrap is unwrapped; a counter reset
+(reboot) yields no rate rather than a spike. Packet loss is NOT a
+router value on this firmware: it is measured from ping probes
+(internet 1.1.1.1 + gateway, one each per cycle, rolling 30-probe
+window, sent vs replies). ICMP via `/system/bin/ping -c 1 -W 1` when
+available, else TCP-connect timing; the method is labelled in the UI
+and recorded in diagnostics with the counter source page/constructor.

@@ -4,6 +4,26 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.8.0] — 2026-12-30
+
+Live dashboard stats, user request: download/upload speed in Mbps
+(MB/s secondary, animated counters + sparkline), packets received/
+sent totals with per-second rates, ping to the internet and to the
+router (avg + jitter), and packet loss — all on the dashboard,
+updating ~every 2 s while it is visible and stopping in background.
+Speed/packets come from router counter deltas (wlaninfo stPacketInfo
+/ ethinfo LANStats, confirmed paths only, wrap/reset handled, reset
+never shown as a spike). The router does not report packet loss, so
+loss is measured honestly from ping probes (sent vs replies, rolling
+30-probe window; ICMP via /system/bin/ping when available, else
+TCP-connect timing, method labelled in UI and diagnostics). Counter
+source + ping method are logged to the action log and auto-uploaded
+as before. Animations audit: tab/screen transitions, device detail,
+settings and dialogs already animated; added animated dashboard
+numbers, loading→content crossfade, card expand/collapse
+(animateContentSize) and list-item animation on traffic counter
+chips. Unconfirmed until on-device retest.
+
 ## [1.7.0] — 2026-12-30
 
 MAC block effective-state fix plus automatic diagnostics. Device

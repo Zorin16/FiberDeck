@@ -49,7 +49,12 @@ fun SectionCard(
     content: @Composable () -> Unit,
 ) {
     Card(
-        modifier = modifier.fillMaxWidth(),
+        // Smooth expand/collapse whenever card content changes size.
+        modifier = modifier
+            .fillMaxWidth()
+            .androidx.compose.animation.animateContentSize(
+                androidx.compose.animation.core.tween(300),
+            ),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -98,7 +103,11 @@ fun InfoRow(label: String, value: String?) {
 @Composable
 fun UnavailableCard(title: String, reason: String, modifier: Modifier = Modifier) {
     Card(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .androidx.compose.animation.animateContentSize(
+                androidx.compose.animation.core.tween(300),
+            ),
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerLow,

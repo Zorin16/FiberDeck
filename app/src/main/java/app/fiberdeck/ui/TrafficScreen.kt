@@ -311,6 +311,7 @@ private fun LiveBandwidthCard(
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(traffic.counters, key = { it.id }) { counter ->
                     FilterChip(
+                        modifier = Modifier.animateItem(tween(350)),
                         selected = counter.id == selected?.id,
                         onClick = { onSelectCounter(counter.id) },
                         label = { Text(counter.label) },

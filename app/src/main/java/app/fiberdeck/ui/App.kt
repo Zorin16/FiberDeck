@@ -452,7 +452,14 @@ private fun MainScaffold(state: UiState, viewModel: FiberViewModel) {
                                         ) { tab ->
                                             when (tab) {
                                                 MainTab.DASHBOARD ->
-                                                    DashboardScreen(snapshot, state.host)
+                                                    DashboardScreen(
+                                                        snapshot,
+                                                        state.host,
+                                                        state.traffic,
+                                                        state.dashboardLive,
+                                                        viewModel::startDashboardLive,
+                                                        viewModel::stopDashboardLive,
+                                                    )
                                                 MainTab.DEVICES -> DevicesScreen(
                                                     state = state,
                                                     onOpenDevice = viewModel::openDevice,
