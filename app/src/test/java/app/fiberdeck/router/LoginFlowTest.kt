@@ -1496,7 +1496,9 @@ class LoginFlowTest {
             }
         }
         assertEquals(200, code)
-        assertEquals(2, featureHits)
+        // v2.0.0: login verification consumes the 53-byte hit, the
+        // re-login verify reads it OK, then the feature read itself.
+        assertEquals(3, featureHits)
         // Initial login + exactly one silent re-login, never a loop.
         assertEquals(
             2,

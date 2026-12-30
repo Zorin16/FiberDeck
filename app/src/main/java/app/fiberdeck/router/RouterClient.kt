@@ -178,7 +178,7 @@ class RouterClient(
         )
         for ((path, markers) in checks) {
             val response = try {
-                fetch(path)
+                fetch(path, closeAfterResponse = true)
             } catch (_: RouterException.SessionExpired) {
                 recordSession("verify $path -> session expired shape")
                 return false
@@ -992,7 +992,7 @@ class RouterClient(
     )
 
     /** GETs a panel page; throws SessionExpired if bounced to the login page. */
-    private fun fetch(path: String): HttpResponse {
+    private fun fetch(path: String, closeAfterResponse: Boolean = false): HttpResponse {
         // Pace requests: the old single-threaded panel dies under a
         // probe storm (v1.4.0 evidence: session lost mid-probe).
         if (requestPacingMs > 0 && lastRequestAtMs > 0) {
@@ -1002,7 +1002,10 @@ class RouterClient(
         }
         panelRequestCount++
         val response = try {
-            http.request("GET", path, headers = panelHeaders("/index.asp"))
+            http.request(
+                "GET", path, headers = panelHeaders("/index.asp"),
+                closeAfterResponse = closeAfterResponse,
+            )
         } catch (e: IOException) {
             recordRequest("GET", path, null, null)
             throw RouterException.Unreachable(host, e)
