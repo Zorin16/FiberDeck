@@ -118,6 +118,7 @@ class LoginFlowTest {
             when {
                 req.path == "/" -> response(loginPage)
                 req.path == "/js/a.js" -> throw SocketException("Connection reset")
+                req.path.startsWith("/js/") -> response("// js")
                 req.path.contains("GetRandCount") -> response("tok123")
                 req.path.contains("login.cgi") -> {
                     fake.setCookie("sid", "abc")
