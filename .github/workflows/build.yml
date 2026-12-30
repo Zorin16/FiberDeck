@@ -25,15 +25,15 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      # compileSdk 36 / buildTools 36.0.0 (app/build.gradle.kts). Install
-      # them explicitly so the build does not depend on whatever the
-      # runner image happens to preinstall.
+      # compileSdk 36 / buildTools 36.0.0 (app/build.gradle.kts). The
+      # runner image preinstalls the Android SDK; install the exact
+      # platform/build-tools explicitly via its sdkmanager.
+      # (android-actions/setup-android@v3 is broken with cmdline-tools
+      # 16: it tries to install the removed 'tools' package.)
       - name: Install Android platform and build tools
         run: |
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;36.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
