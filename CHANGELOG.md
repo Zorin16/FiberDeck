@@ -4,6 +4,34 @@ All notable changes to FiberDeck are documented here. Versions follow the
 GitHub Release tags (`v<versionName>`), which is also what the in-app OTA
 updater compares against.
 
+## [1.3.0] — 2026-12-30
+
+v1.2.0 device test: model HG8245, hardware/software versions, ONT
+registration ONLINE and 2 devices all read correctly; WAN, optical
+and Wi-Fi still unreadable, menu discovery found 1 page, and the
+full diagnostics contained no Wi-Fi probes. v1.3.0 fixes all of it
+in one release, from the exact diagnostic shapes. Optical: the
+V1R006 field names are transOpticPower/revOpticPower, which the
+parser's pick list did not contain — now parsed by name with a
+positional fallback (voltage/temperature/bias included). WAN: the
+confirmed waninfo.asp shape is dhcpmainst(domain,enable) +
+PONPackageInfo(packets) + stLanHostInfo — enable=1 on an INTERNET
+domain now yields Connected with packet counters (the LAN host
+address is never mislabelled as the WAN IP), any-constructor WAN
+records and external script bodies are parsed, and ONT ONLINE
+alone is enough to report internet up instead of "unknown". Menu
+discovery: unquoted frame/href attributes, external menu scripts,
+more seeds (top/left/main/home/frame/menu variants), deeper walk.
+Wi-Fi/DHCP/filters/reboot/password/traffic candidate families now
+include amp/ssmp/security/management paths. Diagnostics: the
+report refreshes after every tab load (it previously only updated
+on connect/refresh, which is why Wi-Fi probes were missing), and
+opening Settings probes every feature family once with redacted
+def/call shapes including script sources and variable names — one
+paste is decisive. Exact-shape fixture tests for opticinfo,
+waninfo and USERDevice. No fake values; features unconfirmed
+until retest.
+
 ## [1.2.0] — 2026-12-30
 
 Login confirmed on device with v1.1.0 (dashboard opened, 2 devices

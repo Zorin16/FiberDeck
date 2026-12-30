@@ -179,6 +179,103 @@ class ParsersTest {
         assertEquals(false, shape.contains("HG8245"))
     }
 
+
+    @Test
+    fun `V1R006 opticinfo shape parses rev and trans optic power`() {
+        // Exact confirmed shape: stOpticInfo(domain,transOpticPower,
+        // revOpticPower,voltage,temperature,bias,rfRxPower,rfOutputPower)
+        val html = """
+            <script>
+            function stOpticInfo(domain,transOpticPower,revOpticPower,voltage,temperature,bias,rfRxPower,rfOutputPower)
+            { this.domain=domain; this.transOpticPower=transOpticPower;
+              this.revOpticPower=revOpticPower; this.voltage=voltage;
+              this.temperature=temperature; this.bias=bias;
+              this.rfRxPower=rfRxPower; this.rfOutputPower=rfOutputPower; }
+            var OpticInfo = new stOpticInfo(
+              "InternetGatewayDevice.X_HW_DEBUG.AMP.OpticInfo",
+              "2.31","-19.42","3298","41","12","--","--");
+            </script>
+        """.trimIndent()
+        val info = RouterClient("192.168.100.1", "u", "p").parseOptical(html)!!
+        assertEquals(-19.42, info.rxPowerDbm!!, 0.001)
+        assertEquals(2.31, info.txPowerDbm!!, 0.001)
+        assertEquals(3298, info.voltageMv)
+        assertEquals(41, info.temperatureC)
+        assertEquals(12, info.biasCurrentMa)
+    }
+
+    @Test
+    fun `V1R006 waninfo dhcpmainst shape is connected with packets`() {
+        val html = """
+            <script>
+            function dhcpmainst(domain,enable,x)
+            { this.domain=domain; this.enable=enable; }
+            function PONPackageInfo(x,PacketsSent,PacketsReceived)
+            { this.PacketsSent=PacketsSent; this.PacketsReceived=PacketsReceived; }
+            function stLanHostInfo(domain,ipaddr,subnetmask)
+            { this.domain=domain; this.ipaddr=ipaddr; this.subnetmask=subnetmask; }
+            var a = new dhcpmainst(
+              "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANIPConnection.1_INTERNET_R_VID_100",
+              "1","");
+            var b = new PONPackageInfo("x","123456","654321");
+            var c = new stLanHostInfo("x","192.168.100.1","255.255.255.0");
+            </script>
+        """.trimIndent()
+        val wan = RouterClient("192.168.100.1", "u", "p").parseWan(html)!!
+        assertEquals(1, wan.size)
+        assertEquals("Connected", wan[0].status)
+        assertEquals(true, wan[0].isConnected)
+        assertEquals(123456L, wan[0].packetsSent)
+        assertEquals(654321L, wan[0].packetsReceived)
+        // LAN host address must not be mislabelled as the WAN IP.
+        assertEquals(null, wan[0].ipAddress)
+    }
+
+    @Test
+    fun `USERDevice confirmed shape renders name ip mac online wifi`() {
+        val html = """
+            <script>
+            function USERDevice(Domain,IpAddr,MacAddr,Port,IpType,DevType,DevStatus,PortType,Time,HostName)
+            { this.Domain=Domain; this.IpAddr=IpAddr; this.MacAddr=MacAddr;
+              this.Port=Port; this.IpType=IpType; this.DevType=DevType;
+              this.DevStatus=DevStatus; this.PortType=PortType;
+              this.Time=Time; this.HostName=HostName; }
+            var d = new Array(new USERDevice("d","192.168.100.5",
+              "AA:BB:CC:DD:EE:FF","SSID1","DHCP","Phone","Online","WIFI",
+              "3600","Galaxy Phone"), null);
+            </script>
+        """.trimIndent()
+        val devices = RouterClient("192.168.100.1", "u", "p")
+            .parseUserDevices(html)!!
+        assertEquals(1, devices.size)
+        assertEquals("Galaxy Phone", devices[0].displayName)
+        assertEquals("192.168.100.5", devices[0].ipAddress)
+        assertEquals(true, devices[0].online)
+        assertEquals(LinkType.WIFI, devices[0].linkType)
+    }
+
+    @Test
+    fun `unquoted frame and href paths are harvested`() {
+        val index = "<frameset><frame src=/html/top.asp>" +
+            "<frame name=menu src=../html/menu.asp></frameset>" +
+            "<a href=/html/amp/wlanbasic/wlanbasic.asp>WLAN</a>"
+        assertEquals(
+            listOf("/html/top.asp", "/html/menu.asp"),
+            Parsers.frameSources(index, "/index.asp"),
+        )
+        assertEquals(
+            true,
+            Parsers.harvestAspPaths(index, "/index.asp")
+                .contains("/html/amp/wlanbasic/wlanbasic.asp"),
+        )
+        assertEquals(
+            listOf("/js/menu.js"),
+            Parsers.scriptSources(
+                "<script src=/js/menu.js></script>", "/index.asp",
+            ),
+        )
+    }
+
     @Test
     fun `empty and garbage pages yield no objects`() {
         assertEquals(0, Parsers.jsObjects("<html><body>404</body></html>").size)

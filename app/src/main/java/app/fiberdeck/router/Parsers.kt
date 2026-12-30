@@ -422,19 +422,43 @@ object Parsers {
     }
 
     /** Every quoted `.asp` path in the page (menu arrays, onclick, href). */
-    fun harvestAspPaths(html: String, basePath: String): List<String> =
-        Regex("""["']([^"'\s]+\.asp[^"']*)["']""", RegexOption.IGNORE_CASE)
-            .findAll(html)
-            .mapNotNull { resolvePath(it.groupValues[1], basePath) }
+    fun harvestAspPaths(html: String, basePath: String): List<String> {
+        val quoted = Regex(
+            """["']([^"'\s]+\.asp[^"']*)["']""", RegexOption.IGNORE_CASE,
+        ).findAll(html).map { it.groupValues[1] }
+        // Unquoted href/src attributes: <a href=../wlan/wlanbasic.asp>
+        val unquoted = Regex(
+            """(?is)\b(?:href|src|action)\s*=\s*([^\s>"']+\.asp[^\s>"']*)""",
+        ).findAll(html).map { it.groupValues[1] }
+        return (quoted + unquoted)
+            .mapNotNull { resolvePath(it, basePath) }
             .distinct()
             .toList()
+    }
 
     /** Frame/iframe srcs — the old panel's index.asp is a frameset. */
     fun frameSources(html: String, basePath: String): List<String> =
         Regex(
-            """(?is)<(?:frame|iframe)[^>]*\bsrc\s*=\s*["']([^"']+)["']""",
+            """(?is)<(?:frame|iframe)[^>]*\bsrc\s*=\s*(?:["']([^"']+)["']|([^\s>]+))""",
         ).findAll(html)
-            .mapNotNull { resolvePath(it.groupValues[1], basePath) }
+            .mapNotNull {
+                resolvePath(
+                    it.groupValues[1].ifEmpty { it.groupValues[2] }, basePath,
+                )
+            }
+            .distinct()
+            .toList()
+
+    /** External script srcs (menu/WAN data may live in a .js file). */
+    fun scriptSources(html: String, basePath: String): List<String> =
+        Regex(
+            """(?is)<script[^>]*\bsrc\s*=\s*(?:["']([^"']+)["']|([^\s>]+))""",
+        ).findAll(html)
+            .mapNotNull {
+                resolvePath(
+                    it.groupValues[1].ifEmpty { it.groupValues[2] }, basePath,
+                )
+            }
             .distinct()
             .toList()
 
@@ -476,8 +500,18 @@ object Parsers {
      * (field names in argument order), first call's argument shapes per
      * constructor, and object-property assignment shapes.
      */
-    fun pageShapeLines(html: String, maxLines: Int = 14): List<String> {
+    fun pageShapeLines(html: String, maxLines: Int = 20): List<String> {
         val lines = mutableListOf<String>()
+        val scripts = scriptSources(html, "/index.asp")
+        if (scripts.isNotEmpty()) {
+            lines += "scripts " + scripts.take(10).joinToString(",")
+        }
+        val varNames = Regex("""\bvar\s+([A-Za-z_$][\w$]*)\s*=""")
+            .findAll(html).map { it.groupValues[1] }.distinct().take(24)
+            .toList()
+        if (varNames.isNotEmpty()) {
+            lines += "vars " + varNames.joinToString(",")
+        }
         val definitions = constructorDefinitions(html)
         for ((name, fields) in definitions.entries.take(6)) {
             lines += "def $name(${fields.joinToString(",") { it.ifEmpty { "_" } }})"

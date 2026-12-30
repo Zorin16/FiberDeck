@@ -32,6 +32,8 @@ data class WanConnection(
     val uptimeSeconds: Long? = null,
     val bytesSent: Long? = null,
     val bytesReceived: Long? = null,
+    val packetsSent: Long? = null,
+    val packetsReceived: Long? = null,
 ) {
     val isConnected: Boolean
         get() = status?.contains("connect", ignoreCase = true) == true &&

@@ -90,6 +90,11 @@ fun DashboardScreen(snapshot: RouterSnapshot, host: String) {
                         InfoRow("Connected for", formatDuration(conn.uptimeSeconds))
                         InfoRow("Data sent", formatBytes(conn.bytesSent))
                         InfoRow("Data received", formatBytes(conn.bytesReceived))
+                        InfoRow("Packets sent", conn.packetsSent?.toString())
+                        InfoRow(
+                            "Packets received",
+                            conn.packetsReceived?.toString(),
+                        )
                     }
                 }
                 is PageResult.Unavailable ->

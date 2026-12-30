@@ -65,6 +65,14 @@ private val WLAN_BASIC_STATIC = listOf(
     "/html/wlanbasic.asp",
     "/html/wlan/wlan.asp",
     "/html/bbsp/wlanbasic.asp",
+    "/html/amp/wlanbasic/wlanbasic.asp",
+    "/html/amp/wlan/wlanbasic.asp",
+    "/html/ssmp/wlanbasic/wlanbasic.asp",
+    "/html/security/wlanbasic.asp",
+    "/html/management/wlanbasic.asp",
+    "/html/amp/wlanbasic.asp",
+    "/html/wlan/wlanbasicconfig.asp",
+    "/html/bbsp/wlanbasic/wlanbasicconfig.asp",
 )
 
 private val WLAN_ADVANCED_KEYWORDS = listOf(
@@ -78,6 +86,11 @@ private val WLAN_ADVANCED_STATIC = listOf(
     "/html/wlanadvanced/wlanadvanced.asp",
     "/html/wlanadvanced.asp",
     "/html/bbsp/wlanadvanced.asp",
+    "/html/amp/wlanadvanced/wlanadvanced.asp",
+    "/html/amp/wlan/wlanadvanced.asp",
+    "/html/ssmp/wlanadvanced/wlanadvanced.asp",
+    "/html/security/wlanadvanced.asp",
+    "/html/amp/wlanadvanced.asp",
 )
 
 private val PARENTAL_KEYWORDS = listOf(
@@ -105,6 +118,10 @@ private val SYSTEM_TOOLS_STATIC = listOf(
     "/html/reset.asp",
     "/html/management/restart.asp",
     "/html/ssmp/management/restart.asp",
+    "/html/amp/management/reset.asp",
+    "/html/management/maintain.asp",
+    "/html/ssmp/management/maintain.asp",
+    "/html/system/systemtools.asp",
 )
 
 private val LOGIN_PASSWORD_KEYWORDS = listOf(
@@ -118,6 +135,9 @@ private val LOGIN_PASSWORD_STATIC = listOf(
     "/html/management/changepassword.asp",
     "/html/modifypassword.asp",
     "/html/ssmp/modifypassword.asp",
+    "/html/amp/management/modifypassword.asp",
+    "/html/management/account.asp",
+    "/html/ssmp/account/account.asp",
 )
 
 /** Discovered pages ranked by keyword priority, then static guesses. */

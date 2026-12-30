@@ -468,6 +468,21 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Keeps the copyable diagnostics current after every tab load. */
+    private fun refreshDiagnostics() {
+        val current = client ?: return
+        _state.update { it.copy(fullDiagnostics = current.fullDiagnostics()) }
+    }
+
+    /** Probes every feature family, then refreshes the report. */
+    fun prepareFullDiagnostics() {
+        val current = client ?: return
+        viewModelScope.launch {
+            runCatching { current.probeAllFeaturePages() }
+            refreshDiagnostics()
+        }
+    }
+
     fun loadControlState() {
         val current = client ?: return
         if (_state.value.controlLoading) return
@@ -476,6 +491,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val control = current.loadDeviceControlState()
                 _state.update { it.copy(controlLoading = false, controlState = control) }
+                refreshDiagnostics()
             } catch (e: RouterException) {
                 _state.update { it.copy(controlLoading = false) }
                 showMessage(ActionMessageKind.FAILED, friendlyError(e, automatic = false))
@@ -634,6 +650,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val wifi = current.loadWifiState()
                 _state.update { it.copy(wifiLoading = false, wifiState = wifi) }
+                refreshDiagnostics()
             } catch (e: RouterException) {
                 _state.update { it.copy(wifiLoading = false) }
                 if (!quiet) {
@@ -706,6 +723,7 @@ class FiberViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(routerActionsLoading = false, routerActions = actions)
                 }
+                refreshDiagnostics()
             } catch (e: RouterException) {
                 _state.update { it.copy(routerActionsLoading = false) }
                 showMessage(ActionMessageKind.FAILED, friendlyError(e, automatic = false))

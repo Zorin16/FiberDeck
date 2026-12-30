@@ -688,3 +688,10 @@ logs in as telecomadmin but feature-detects anyway.
   shown), dBm/IP range validation. Diagnostics carry constructor
   definitions + redacted arg/property shapes + menu walk.
   Dashboard values unconfirmed until v1.2.0 retest.
+
+## v1.3.0 confirmed shapes (V1R006C00S220, plain HG8245)
+
+- `/html/status/opticinfo.asp`: `stOpticInfo(domain,transOpticPower,revOpticPower,voltage,temperature,bias,rfRxPower,rfOutputPower)`.
+- `/html/status/waninfo.asp`: `dhcpmainst(domain,enable,_)`, `PONPackageInfo(_,PacketsSent,PacketsReceived)`, `stLanHostInfo(domain,ipaddr,subnetmask)`; no CurrentWan constructor in probes.
+- `/html/status/userdevinfo.asp`: `USERDevice(Domain,IpAddr,MacAddr,Port,IpType,DevType,DevStatus,PortType,Time,HostName)`, `DHCPLeaseTime(Domain,IPAddress,MACAddress,LeaseTimeRemaining)`.
+- `/index.asp` frameset walk found only `/refresh.asp` in v1.2.0; v1.3.0 also handles unquoted attributes and external menu scripts.

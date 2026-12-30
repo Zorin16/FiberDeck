@@ -1036,6 +1036,75 @@ class RouterClient(
         while (probeLog.size > 400) probeLog.removeAt(0)
     }
 
+    /**
+     * Probes every feature family once (read-only GETs, sequential,
+     * bounded) so one diagnostics paste covers Wi-Fi, DHCP, filters,
+     * reboot, password and traffic — not just the dashboard pages.
+     * Shapes only; see [recordProbe].
+     */
+    suspend fun probeAllFeaturePages() = mutex.withLock {
+        if (!loggedIn) return@withLock
+        if (discoveredPages.isEmpty()) discoveredPages = discoverPages()
+        val families = linkedMapOf(
+            "WLAN basic" to listOf(
+                "wlanbasic", "/html/bbsp/wlanbasic/wlanbasic.asp",
+                "/html/amp/wlanbasic/wlanbasic.asp",
+                "/html/wlan/wlanbasic.asp", "/html/ssmp/wlanbasic/wlanbasic.asp",
+                "/html/security/wlanbasic.asp", "/html/wlanbasic.asp",
+            ),
+            "WLAN advanced" to listOf(
+                "wlanadvanced", "/html/bbsp/wlanadvanced/wlanadvanced.asp",
+                "/html/amp/wlanadvanced/wlanadvanced.asp",
+                "/html/wlan/wlanadvanced.asp", "/html/wlanadvanced.asp",
+            ),
+            "dhcp server" to listOf(
+                "dhcpserver", "/html/bbsp/dhcpserver/dhcpserver.asp",
+                "/html/lan/dhcpserver.asp", "/html/amp/dhcpserver/dhcpserver.asp",
+                "/html/lan/lanhostconfig.asp",
+            ),
+            "DHCP static IP" to listOf(
+                "dhcpstatic", "/html/bbsp/dhcpstatic/dhcpstatic.asp",
+                "/html/lan/dhcpstatic.asp", "/html/amp/dhcpstatic/dhcpstatic.asp",
+            ),
+            "WLAN MAC filter" to listOf(
+                "wlanmacfilter", "/html/bbsp/wlanmacfilter/wlanmacfilter.asp",
+                "/html/security/wlanmacfilter.asp",
+                "/html/amp/wlanmacfilter/wlanmacfilter.asp",
+            ),
+            "IP filter" to listOf(
+                "ipoutgoing", "/html/security/ipoutgoing.asp",
+                "/html/security/ipincoming.asp", "/html/security/ipfilter.asp",
+            ),
+            "system tools" to listOf(
+                "reset", "/html/management/reset.asp",
+                "/html/ssmp/management/reset.asp", "/html/system/reset.asp",
+                "/html/management/systemtools.asp",
+            ),
+            "modify login password" to listOf(
+                "modifypassword", "/html/management/modifypassword.asp",
+                "/html/ssmp/management/modifypassword.asp",
+                "/html/system/modifypassword.asp",
+            ),
+            "traffic" to listOf(
+                "ethinfo", "/html/status/ethinfo.asp",
+                "/html/status/wlaninfo.asp", "/html/status/packetinfo.asp",
+                "/html/bbsp/common/GetWanInfoStats.asp",
+            ),
+        )
+        for ((feature, static) in families) {
+            val paths = candidates(static.first(), *static.drop(1).toTypedArray())
+            for (path in paths.take(8)) {
+                val response = runCatching { fetch(path) }.getOrNull()
+                    ?: continue
+                recordProbe(feature, path, response.body, response.code)
+                if (response.code in 200..299 && response.body.isNotBlank()) {
+                    identifiedPages.putIfAbsent(feature, path)
+                    break
+                }
+            }
+        }
+    }
+
     /** One complete redacted report: login scheme + feature probes. */
     fun fullDiagnostics(): String = buildString {
         appendLine(lastLoginDiagnostics ?: "FiberDeck login diagnostics: none yet")
@@ -1167,9 +1236,27 @@ class RouterClient(
 
     private fun snapshotLocked(): RouterSnapshot {
         if (discoveredPages.isEmpty()) discoveredPages = discoverPages()
+        val deviceInfo = fetchDeviceInfo()
+        var wan = fetchWan()
+        // ONT registered ONLINE is real evidence the fiber link is up;
+        // never report "unknown" just because waninfo.asp's WAN table
+        // shape was not readable. Label it as derived, not measured.
+        val ontOnline = (deviceInfo as? PageResult.Ok)?.value
+            ?.ontRegistrationStatus?.contains("online", true) == true
+        if (ontOnline && wan !is PageResult.Ok) {
+            wan = PageResult.Ok(
+                listOf(
+                    WanConnection(
+                        name = "INTERNET",
+                        serviceType = "INTERNET",
+                        status = "Connected",
+                    ),
+                ),
+            )
+        }
         return RouterSnapshot(
-            deviceInfo = fetchDeviceInfo(),
-            wan = fetchWan(),
+            deviceInfo = deviceInfo,
+            wan = wan,
             optical = fetchOptical(),
             devices = fetchDevices(),
             fetchedAtMillis = System.currentTimeMillis(),
@@ -1202,9 +1289,13 @@ class RouterClient(
         listOf(
             "/index.asp", "/html/index.asp", "/frame.asp",
             "/html/frame.asp", "/menu.asp", "/html/menu.asp",
+            "/top.asp", "/html/top.asp", "/left.asp", "/html/left.asp",
+            "/main.asp", "/html/main.asp", "/home.asp", "/html/home.asp",
+            "/html/frame/frame.asp", "/frame/frame.asp",
+            "/html/menu/menu.asp", "/menu/menu.asp",
         ).forEach { queue.add(it to 0) }
         var fetches = 0
-        while (queue.isNotEmpty() && fetches < 40) {
+        while (queue.isNotEmpty() && fetches < 70) {
             val (path, depth) = queue.removeFirst()
             if (!visited.add(path)) continue
             val response = runCatching { fetch(path) }.getOrNull() ?: continue
@@ -1212,6 +1303,28 @@ class RouterClient(
             if (response.code !in 200..299 || response.body.isBlank()) continue
             val frames = Parsers.frameSources(response.body, path)
             val links = Parsers.harvestAspPaths(response.body, path)
+            // Menu trees are often built by an external script; harvest
+            // .asp paths from referenced .js files too (bounded).
+            val scriptLinks = if (depth < 2) {
+                Parsers.scriptSources(response.body, path)
+                    .filter { it.endsWith(".js", true) }
+                    .filter { !it.contains("jquery", true) }
+                    .take(4)
+                    .flatMap { script ->
+                        if (fetches >= 70 || !visited.add(script)) {
+                            emptyList()
+                        } else {
+                            fetches++
+                            runCatching { fetch(script) }.getOrNull()
+                                ?.takeIf { it.code in 200..299 }
+                                ?.let { Parsers.harvestAspPaths(it.body, script) }
+                                ?: emptyList()
+                        }
+                    }
+            } else {
+                emptyList()
+            }
+            val allLinks = (links + scriptLinks).distinct()
             val line = "menu $path -> frames ${frames.size}, links ${links.size}" +
                 if (frames.isNotEmpty()) {
                     " [" + frames.joinToString(", ") + "]"
@@ -1220,9 +1333,9 @@ class RouterClient(
                 }
             if (line !in menuTreeLog) menuTreeLog += line
             found.addAll(frames)
-            found.addAll(links)
-            if (depth < 3) {
-                val next = (frames + links).filter { candidate ->
+            found.addAll(allLinks)
+            if (depth < 4) {
+                val next = (frames + allLinks).filter { candidate ->
                     candidate !in visited && isMenuLike(candidate)
                 }.distinct()
                 // Frames first: they carry the menu tree.
@@ -1251,8 +1364,9 @@ class RouterClient(
             "WAN information" to listOf("waninfo"),
             "optical information" to listOf("opticinfo", "opticalinfo"),
             "connected devices" to listOf("userdevinfo", "lanuserinfo"),
-            "wifi basic" to listOf("wlanbasic"),
-            "wifi advanced" to listOf("wlanadvanced"),
+            "wifi basic" to listOf("wlanbasic", "wlanconfig", "basicwlan"),
+            "wifi advanced" to listOf("wlanadvanced", "advancedwlan"),
+            "wifi security" to listOf("wlansecurity", "securitywlan"),
             "mac filter" to listOf("wlanmacfilter", "macfilter"),
             "ip filter" to listOf("ipoutgoing", "ipfilter", "ipincoming"),
             "dhcp static" to listOf("dhcpstatic"),
@@ -1300,7 +1414,7 @@ class RouterClient(
         ),
     ) { body -> parseUserDevices(body) }
 
-    private fun parseUserDevices(body: String): List<ConnectedDevice>? {
+    internal fun parseUserDevices(body: String): List<ConnectedDevice>? {
         val records = Parsers.jsRecords(body).filter {
             it.constructor.contains("USERDevice", true) ||
                 it.constructor.contains("UserDev", true)
@@ -1471,9 +1585,19 @@ class RouterClient(
             "/html/wan/waninfo.asp",
             "/html/status/wan.asp",
         ),
-    ) { body -> parseWan(body) }
+    ) { body -> parseWan(body + externalScriptBodies(body, "/html/status/waninfo.asp")) }
 
-    private fun parseWan(body: String): List<WanConnection>? {
+    /** Bodies of non-library external scripts a page references. */
+    private fun externalScriptBodies(body: String, basePath: String): String =
+        Parsers.scriptSources(body, basePath)
+            .filter { it.endsWith(".js", true) && !it.contains("jquery", true) }
+            .take(4)
+            .joinToString("\n") { script ->
+                runCatching { fetch(script) }.getOrNull()
+                    ?.takeIf { it.code in 200..299 }?.body ?: ""
+            }
+
+    internal fun parseWan(body: String): List<WanConnection>? {
         val connections = mutableListOf<WanConnection>()
         // 1) Property-assignment objects: CurrentWan.Status = 'Connected'
         //    (the confirmed waninfo.asp shape; its table is document.write
@@ -1489,18 +1613,67 @@ class RouterClient(
             if (!looksWan) continue
             wanFromFields(props)?.let { connections += it }
         }
-        // 2) Constructor records with WAN-ish fields.
+        // 2) Constructor records with WAN-ish fields (any constructor:
+        //    stWan* definitions may not carry "Wan" in the name).
         if (connections.isEmpty()) {
             for (record in Parsers.jsRecords(body)) {
                 val fields = record.fields
                 val looksWan = record.constructor.contains("Wan", true) ||
                     fields.keys.any {
-                        Parsers.normalizeKey(it).contains("wan") ||
-                            Parsers.normalizeKey(it) == "connectionstatus"
+                        val k = Parsers.normalizeKey(it)
+                        k.contains("wan") || k == "connectionstatus" ||
+                            k in setOf(
+                                "ipv4ipaddress", "ipaddress", "servicetype",
+                                "defaultgateway", "vlanid",
+                            )
                     }
                 if (!looksWan) continue
                 wanFromFields(fields)?.let { connections += it }
                     ?: wanFromArgs(record.args)?.let { connections += it }
+            }
+        }
+        // 3) Confirmed V1R006 waninfo.asp shape: dhcpmainst(domain,
+        //    enable, _) + PONPackageInfo(_,PacketsSent,PacketsReceived)
+        //    + stLanHostInfo(domain,ipaddr,subnetmask). enable=1 on an
+        //    INTERNET domain is the WAN-up evidence; the LAN host
+        //    address is NOT the WAN IP and is never labelled as such.
+        if (connections.isEmpty()) {
+            val records = Parsers.jsRecords(body)
+            val dhcp = records.firstOrNull {
+                it.constructor.contains("dhcpmain", true)
+            }
+            if (dhcp != null) {
+                val domain = dhcp.fields.pick("domain") ?: dhcp.args.getOrNull(0)
+                val enable = dhcp.fields.pick("enable", "Enable")
+                    ?: dhcp.args.getOrNull(1)
+                val pon = records.firstOrNull {
+                    it.constructor.contains("PONPackage", true)
+                }
+                connections += WanConnection(
+                    name = domain?.let { Parsers.cleanValue(it) }
+                        ?.substringAfterLast('.')
+                        ?.takeIf { it.length in 2..80 },
+                    serviceType = when {
+                        domain?.contains("INTERNET", true) == true -> "INTERNET"
+                        domain?.contains("TR069", true) == true -> "TR069"
+                        else -> "INTERNET"
+                    },
+                    status = when (enable?.trim()) {
+                        "1", "true", "True" -> "Connected"
+                        "0", "false", "False" -> "Disconnected"
+                        else -> null
+                    },
+                    bytesSent = null,
+                    bytesReceived = null,
+                    packetsSent = Parsers.parseLong(
+                        pon?.fields?.pick("PacketsSent")
+                            ?: pon?.args?.getOrNull(1),
+                    ),
+                    packetsReceived = Parsers.parseLong(
+                        pon?.fields?.pick("PacketsReceived")
+                            ?: pon?.args?.getOrNull(2),
+                    ),
+                )
             }
         }
         if (connections.isNotEmpty()) {
@@ -1508,7 +1681,7 @@ class RouterClient(
                 listOf(it.name, it.ipAddress, it.status).joinToString("|")
             }
         }
-        // 3) Visible label table (scripts already stripped by labelValues,
+        // 4) Visible label table (scripts already stripped by labelValues,
         //    so document.write templates cannot leak in as values).
         val labels = Parsers.labelValues(body)
         val ip = labels.find("ip address")?.let { Parsers.findIpv4(it) }
@@ -1657,13 +1830,24 @@ class RouterClient(
         ),
     ) { body -> parseOptical(body) }
 
-    private fun parseOptical(body: String): OpticalInfo? {
+    internal fun parseOptical(body: String): OpticalInfo? {
         val merged = LinkedHashMap<String, String>()
-        Parsers.jsRecords(body)
+        val opticRecords = Parsers.jsRecords(body)
             .filter { it.constructor.contains("Optic", true) }
-            .forEach { record ->
-                record.fields.forEach { (k, v) -> merged.putIfAbsent(k, v) }
+        opticRecords.forEach { record ->
+            record.fields.forEach { (k, v) -> merged.putIfAbsent(k, v) }
+        }
+        // Positional fallback for the confirmed V1R006 shape:
+        // stOpticInfo(domain,transOpticPower,revOpticPower,voltage,
+        // temperature,bias,rfRxPower,rfOutputPower).
+        opticRecords.firstOrNull()?.args?.let { a ->
+            listOf(
+                "transOpticPower", "revOpticPower", "voltage",
+                "temperature", "bias",
+            ).forEachIndexed { i, name ->
+                a.getOrNull(i + 1)?.let { merged.putIfAbsent(name, it) }
             }
+        }
         Parsers.propertyAssignments(body).values.forEach { props ->
             props.forEach { (k, v) -> merged.putIfAbsent(k, v) }
         }
@@ -1671,12 +1855,18 @@ class RouterClient(
         fun dbm(raw: String?, range: ClosedFloatingPointRange<Double>): Double? =
             Parsers.parseDouble(raw)?.takeIf { it in range }
         val rx = dbm(
-            merged.pick("RxPower", "RXPower", "ReceivePower", "RxOpticalPower")
+            merged.pick(
+                "revOpticPower", "RxPower", "RXPower", "ReceivePower",
+                "RxOpticalPower", "RecvOpticPower", "OpticalRxPower",
+            )
                 ?: labels.find("rx optical power", "receive optical", "rx power"),
             -50.0..0.0,
         )
         val tx = dbm(
-            merged.pick("TxPower", "TXPower", "TransmitPower", "TxOpticalPower")
+            merged.pick(
+                "transOpticPower", "TxPower", "TXPower", "TransmitPower",
+                "TxOpticalPower", "OpticalTxPower",
+            )
                 ?: labels.find("tx optical power", "transmit optical", "tx power"),
             -20.0..15.0,
         )
@@ -1685,7 +1875,7 @@ class RouterClient(
                 ?: labels.find("working voltage", "voltage"),
         )
         val biasRaw = Parsers.parseDouble(
-            merged.pick("BiasCurrent", "Bias", "TxBiasCurrent")
+            merged.pick("bias", "BiasCurrent", "Bias", "TxBiasCurrent")
                 ?: labels.find("bias current", "bias"),
         )
         val tempRaw = Parsers.parseDouble(

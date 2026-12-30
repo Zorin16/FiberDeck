@@ -89,7 +89,9 @@ fun SettingsScreen(
     onDownloadUpdate: () -> Unit,
     onInstallUpdate: () -> Unit,
     onDismissMessage: () -> Unit = {},
+    onPrepareDiagnostics: () -> Unit = {},
 ) {
+    androidx.compose.runtime.LaunchedEffect(Unit) { onPrepareDiagnostics() }
     Scaffold(
         topBar = {
             TopAppBar(
